@@ -1,0 +1,7 @@
+# Generated backup artifacts: never commit them (this repository is public).
+_sensitive_datas.tar.xz
+*.enc
+*.sha256
+gpg_*.key
+ssh_*.key
+.env
