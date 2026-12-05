@@ -35,8 +35,11 @@ BACKUP_SSH=1 BACKUP_GPG=1 ./_sensitive_datas/store_sensitive_datas
 ./_sensitive_datas/restore_sensitive_datas
 ```
 
-- Edit the `FILES_TO_BACKUP` list at the top of `store_sensitive_datas` for the
-  files of your project.
+- List the files of your project in `_sensitive_datas_project/files_to_backup.txt`
+  (one path or glob per line, `#` for comments; start from
+  [files_to_backup.txt.example](files_to_backup.txt.example)). The script itself
+  is never edited, so toolkit updates do not conflict with your list. Without
+  that file, the list built into the script is used.
 - `BACKUP_SSH=1` backs up the key referenced by `core.sshCommand` (`-i <key>`),
   `BACKUP_GPG=1` the key referenced by `user.signingkey`.
 - The encrypted archive and its `.sha256` are written to
@@ -63,11 +66,19 @@ Older versions wrote the backup inside `_sensitive_datas/`. Nothing breaks:
 The archive format did not change. To open a new backup with an older
 `restore_sensitive_datas`, copy the two files into `_sensitive_datas/`.
 
+## Compatibility guarantee
+
+`restore_sensitive_datas` can restore a backup written by **any earlier version**
+(historical location `_sensitive_datas/`, with or without `.sha256`, with or
+without SSH/GPG keys). CI enforces it with frozen backups in
+[tests/fixtures](tests/fixtures). `store_sensitive_datas` may evolve.
+
 ## Development
 
 ```bash
-shellcheck store_sensitive_datas restore_sensitive_datas git-clone-and-config.sh
+shellcheck store_sensitive_datas restore_sensitive_datas git-clone-and-config.sh tests/compat.sh
+tests/compat.sh
 ```
 
-CI runs the same command and checks that all scripts report the version found
+CI runs the same commands and checks that all scripts report the version found
 in the latest `CHANGELOG.md` entry.

@@ -55,6 +55,12 @@
 #   _sensitive_datas_project/_sensitive_datas.tar.xz.enc    (encrypted backup)
 #   _sensitive_datas_project/_sensitive_datas.tar.xz.sha256 (integrity hash)
 #
+# Files to back up (so the script itself never has to be edited):
+#   _sensitive_datas_project/files_to_backup.txt, one path or glob per line,
+#   relative to PROJECT_ROOT; blank lines and "#" comments are ignored. See
+#   files_to_backup.txt.example. Without that file the list built into this
+#   script (FILES_TO_BACKUP below) is used.
+#
 # Why a separate directory: when this toolkit is installed as a git subtree in
 # "_sensitive_datas/", that directory belongs to the toolkit repository. Project
 # artifacts must not be written there. Set BACKUP_DIR to change the location
@@ -65,7 +71,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -80,12 +86,20 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# List of files and directories to include in the backup (relative to PROJECT_ROOT)
+# Built-in list of files and directories to include in the backup (relative to
+# PROJECT_ROOT). It is only a FALLBACK: prefer
+# _sensitive_datas_project/files_to_backup.txt, which replaces this list and
+# survives toolkit updates (no local edit of the script, no merge conflict).
 FILES_TO_BACKUP=(
     worker/.env
     worker/.wrangler
     worker/.dev.vars
 )
+
+# Key files staged by the SSH/GPG sections below. They are kept apart from
+# FILES_TO_BACKUP so that files_to_backup.txt can replace the latter without
+# dropping the keys.
+STAGED_FILES=()
 
 # .env file is located one level from this script
 # load it
@@ -125,7 +139,7 @@ if [ "${BACKUP_SSH}" = "1" ] || [ "${BACKUP_SSH}" = "true" ]; then
             # Save original path for restoration
             SSH_KEY_FILENAME=$(basename "$SSH_KEY_PATH")
             echo "$SSH_KEY_FILENAME" > _sensitive_datas/ssh_key_filename.txt
-            FILES_TO_BACKUP+=("_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key" "_sensitive_datas/ssh_key_filename.txt")
+            STAGED_FILES+=("_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key" "_sensitive_datas/ssh_key_filename.txt")
             echo "✓ SSH key configured for backup: $SSH_KEY_PATH"
         else
             echo "⚠️  SSH key path not found or invalid: $SSH_KEY_PATH"
@@ -147,9 +161,9 @@ if [ "${BACKUP_GPG}" = "1" ] || [ "${BACKUP_GPG}" = "true" ]; then
         # Export private key
         gpg --export-secret-keys "$GPG_KEY_ID" > _sensitive_datas/gpg_private.key 2>/dev/null
         if [ -s "_sensitive_datas/gpg_public.key" ] && [ -s "_sensitive_datas/gpg_private.key" ]; then
-            FILES_TO_BACKUP+=("_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key")
+            STAGED_FILES+=("_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key")
             echo "$GPG_KEY_ID" > _sensitive_datas/gpg_key_id.txt
-            FILES_TO_BACKUP+=("_sensitive_datas/gpg_key_id.txt")
+            STAGED_FILES+=("_sensitive_datas/gpg_key_id.txt")
             echo "✓ GPG key configured for backup: $GPG_KEY_ID"
         else
             echo "⚠️  Failed to export GPG key: $GPG_KEY_ID"
@@ -162,7 +176,8 @@ fi
 
 # Where the encrypted archive and its hash are written. Overridable from the
 # environment; a relative value is resolved against PROJECT_ROOT below.
-BACKUP_DIR="${BACKUP_DIR:-_sensitive_datas_project}"
+PROJECT_DIR="_sensitive_datas_project"
+BACKUP_DIR="${BACKUP_DIR:-$PROJECT_DIR}"
 # Previous location (before 3.1.0). Only used to warn about a stale backup.
 LEGACY_DIR="_sensitive_datas"
 
@@ -202,6 +217,29 @@ mkdir -p "$BACKUP_PATH" || {
     echo "ERROR: cannot create backup directory: $BACKUP_PATH"
     exit 1
 }
+
+# Load the list of files to back up from the project, if provided. The file
+# replaces the built-in list. Format: one path or glob per line, relative to
+# PROJECT_ROOT; surrounding whitespace is trimmed; blank lines and lines
+# starting with "#" are ignored. Entries are split on whitespace by the glob
+# expansion below, so avoid spaces in names. It always lives in PROJECT_DIR,
+# even when BACKUP_DIR points elsewhere.
+FILES_LIST="$PROJECT_ROOT/$PROJECT_DIR/files_to_backup.txt"
+if [ -f "$FILES_LIST" ]; then
+    FILES_TO_BACKUP=()
+    while IFS= read -r entry || [ -n "$entry" ]; do
+        entry=${entry%$'\r'}                      # tolerate CRLF files
+        entry="${entry#"${entry%%[![:space:]]*}"}" # trim leading whitespace
+        entry="${entry%"${entry##*[![:space:]]}"}" # trim trailing whitespace
+        case "$entry" in ""|"#"*) continue ;; esac
+        FILES_TO_BACKUP+=("$entry")
+    done < "$FILES_LIST"
+    echo "Using the file list from $PROJECT_DIR/files_to_backup.txt (${#FILES_TO_BACKUP[@]} entries)"
+else
+    echo "No $PROJECT_DIR/files_to_backup.txt: using the list built into this script"
+fi
+# Re-add the key files staged by the SSH/GPG sections.
+FILES_TO_BACKUP+=("${STAGED_FILES[@]}")
 
 # Sanitize FILES_TO_BACKUP: expand globs and produce relative paths (no '..')
 sanitized_files=()

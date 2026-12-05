@@ -30,7 +30,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in

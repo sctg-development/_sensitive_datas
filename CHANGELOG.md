@@ -7,6 +7,27 @@ the project uses [Semantic Versioning](https://semver.org/).
 Bump `VERSION` in **all three scripts** and add an entry here for every release
 (CI fails if they disagree).
 
+## [3.2.0] - 2026-12-05
+
+### Added
+- **The list of files to back up now lives in the project**, in
+  `_sensitive_datas_project/files_to_backup.txt` (one path or glob per line,
+  `#` comments allowed, see `files_to_backup.txt.example`). The script no longer
+  has to be edited, so updating the toolkit never conflicts with a project's
+  own list. SSH/GPG keys (`BACKUP_SSH` / `BACKUP_GPG`) are still added
+  automatically.
+- `tests/compat.sh` and frozen legacy backups in `tests/fixtures/`: CI restores
+  backups made by an old `store_sensitive_datas` with the current
+  `restore_sensitive_datas`.
+
+### Changed
+- Without `files_to_backup.txt`, the list built into `store_sensitive_datas`
+  is still used, so existing projects keep working unchanged.
+
+### Compatibility
+- **Policy:** `restore_sensitive_datas` must always be able to restore a backup
+  written by any earlier version. `store_sensitive_datas` may evolve.
+
 ## [3.1.0] - 2026-12-05
 
 ### Changed

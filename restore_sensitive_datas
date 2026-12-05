@@ -43,8 +43,17 @@
 # - CRYPTOKEN environment variable must be set for decryption (if encrypted)
 # - OpenSSL must be installed
 # - tar must be installed
-# - Encrypted backup file must exist: _sensitive_datas_project/_sensitive_datas.tar.xz.enc
-#   (backups made before 3.1.0 in _sensitive_datas/ are still found, see below)
+# - Encrypted backup file must exist, looked up in this order:
+#     1. $BACKUP_DIR (relative to PROJECT_ROOT, or absolute) when set;
+#     2. _sensitive_datas_project/_sensitive_datas.tar.xz.enc;
+#     3. _sensitive_datas/_sensitive_datas.tar.xz.enc (historical location).
+#
+# COMPATIBILITY POLICY (this script only): it must always be able to restore a
+# backup written by ANY earlier version of store_sensitive_datas. Never change
+# the cipher/PBKDF2 parameters, the archive layout it expects
+# ("_sensitive_datas/ssh_*.key", "gpg_*.key", ...) or the lookup order above
+# without keeping the old behavior. tests/compat.sh guards this in CI with a
+# frozen backup made by an old version (tests/fixtures/).
 #
 # Usage:
 #   export PROJECT_ROOT="/path/to/project"
@@ -56,7 +65,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in

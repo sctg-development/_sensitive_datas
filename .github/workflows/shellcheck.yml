@@ -12,7 +12,12 @@ jobs:
 
       # ShellCheck is preinstalled on GitHub's Ubuntu runners.
       - name: Lint scripts
-        run: shellcheck store_sensitive_datas restore_sensitive_datas git-clone-and-config.sh
+        run: shellcheck store_sensitive_datas restore_sensitive_datas git-clone-and-config.sh tests/compat.sh
+
+      # The restore script must always read backups written by older versions
+      # (frozen in tests/fixtures/).
+      - name: Compatibility tests
+        run: tests/compat.sh
 
       # All scripts are released together: they must report the same version
       # and it must match the latest entry of CHANGELOG.md.

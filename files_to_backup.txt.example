@@ -1,0 +1,14 @@
+# Files and directories backed up by store_sensitive_datas.
+#
+# Copy this file to _sensitive_datas_project/files_to_backup.txt in your project
+# and adapt it. It replaces the list built into the script, so the script never
+# needs to be edited and toolkit updates do not conflict with your changes.
+#
+# - One path or glob per line, relative to PROJECT_ROOT.
+# - Blank lines and lines starting with "#" are ignored.
+# - Avoid spaces in names (entries are split on whitespace by glob expansion).
+# - SSH/GPG keys are not listed here: use BACKUP_SSH=1 / BACKUP_GPG=1.
+
+worker/.env
+worker/.dev.vars
+worker/.wrangler
