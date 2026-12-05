@@ -35,6 +35,10 @@ Bump `VERSION` in **all three scripts** and add an entry here for every release
 - `store_sensitive_datas` warns when a stale backup remains in the legacy
   location and prints the command to remove it. It never deletes it itself.
 
+### Notes
+- `git-clone-and-config.sh` has no functional change; its version is only
+  aligned with the rest of the toolkit.
+
 ## [3.0.0] - 2026-12-05
 
 First release of the standalone repository. Earlier script versions were
