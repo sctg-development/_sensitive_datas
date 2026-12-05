@@ -51,13 +51,21 @@
 #   export CRYPTOKEN="your-encryption-key"
 #   ./store_sensitive_datas
 #
-# Output:
-#   _sensitive_datas/_sensitive_datas.tar.xz.enc (encrypted backup)
+# Output (project data, to be committed in the PROJECT repository):
+#   _sensitive_datas_project/_sensitive_datas.tar.xz.enc    (encrypted backup)
+#   _sensitive_datas_project/_sensitive_datas.tar.xz.sha256 (integrity hash)
+#
+# Why a separate directory: when this toolkit is installed as a git subtree in
+# "_sensitive_datas/", that directory belongs to the toolkit repository. Project
+# artifacts must not be written there. Set BACKUP_DIR to change the location
+# (relative to PROJECT_ROOT, or absolute). The archive content is unchanged, so
+# older restore scripts can still read it once the two files are copied to
+# "_sensitive_datas/".
 # =============================================================================
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.0.0"
+VERSION="3.1.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -152,6 +160,12 @@ if [ "${BACKUP_GPG}" = "1" ] || [ "${BACKUP_GPG}" = "true" ]; then
     fi
 fi
 
+# Where the encrypted archive and its hash are written. Overridable from the
+# environment; a relative value is resolved against PROJECT_ROOT below.
+BACKUP_DIR="${BACKUP_DIR:-_sensitive_datas_project}"
+# Previous location (before 3.1.0). Only used to warn about a stale backup.
+LEGACY_DIR="_sensitive_datas"
+
 # Encryption configuration
 # AES-256-CBC with PBKDF2 provides strong encryption with key derivation
 # Note: AES-GCM would be preferred for authenticated encryption, but may not be
@@ -176,6 +190,16 @@ fi
 
 cd "$PROJECT_ROOT" || {
     echo "ERROR: cannot enter PROJECT_ROOT: $PROJECT_ROOT"
+    exit 1
+}
+
+# Resolve the backup directory (absolute paths are used as is) and create it.
+case "$BACKUP_DIR" in
+    /*) BACKUP_PATH="$BACKUP_DIR" ;;
+    *)  BACKUP_PATH="$PROJECT_ROOT/$BACKUP_DIR" ;;
+esac
+mkdir -p "$BACKUP_PATH" || {
+    echo "ERROR: cannot create backup directory: $BACKUP_PATH"
     exit 1
 }
 
@@ -208,12 +232,12 @@ fi
 # Step 2: Create compressed archive
 # ---------------------------------
 echo "Creating compressed archive of sensitive files..."
-rm -f _sensitive_datas/_sensitive_datas.tar.xz
-tar -cvJf _sensitive_datas/_sensitive_datas.tar.xz \
+rm -f "$BACKUP_PATH/_sensitive_datas.tar.xz"
+tar -cvJf "$BACKUP_PATH/_sensitive_datas.tar.xz" \
     "${FILES_TO_BACKUP[@]}"
 
 # Verify archive was created successfully
-if [ ! -s _sensitive_datas/_sensitive_datas.tar.xz ]; then
+if [ ! -s "$BACKUP_PATH/_sensitive_datas.tar.xz" ]; then
     echo "ERROR: Failed to create archive"
     exit 1
 fi
@@ -221,47 +245,39 @@ fi
 # Step 3: Calculate integrity hash
 # -----------------------------------
 echo "Calculating SHA256 integrity hash..."
-ARCHIVE_HASH=$(sha256sum _sensitive_datas/_sensitive_datas.tar.xz | cut -d' ' -f1)
-echo "$ARCHIVE_HASH" > _sensitive_datas/_sensitive_datas.tar.xz.sha256
+ARCHIVE_HASH=$(sha256sum "$BACKUP_PATH/_sensitive_datas.tar.xz" | cut -d' ' -f1)
+echo "$ARCHIVE_HASH" > "$BACKUP_PATH/_sensitive_datas.tar.xz.sha256"
 echo "✓ Integrity hash saved: $ARCHIVE_HASH"
 
-# Step 4: Ensure .gitignore excludes the archive
-# -----------------------------------------------
-GITIGNORE_FILE="$PROJECT_ROOT/_sensitive_datas/.gitignore"
-if [ ! -f "$GITIGNORE_FILE" ]; then
-    echo "Creating .gitignore file to exclude sensitive archive..."
-    # Ensure the directory exists
-    mkdir -p "$PROJECT_ROOT/_sensitive_datas"
-    printf '%s\n' "_sensitive_datas.tar.xz" "*.enc" "*.sha256" > "$GITIGNORE_FILE"
-    echo "✓ Created $GITIGNORE_FILE with archive exclusion rules"
-elif ! grep -q "^_sensitive_datas\.tar\.xz$" "$GITIGNORE_FILE"; then
-    echo "Adding archive exclusion to existing .gitignore..."
-    echo "_sensitive_datas.tar.xz" >> "$GITIGNORE_FILE"
-    echo "✓ Updated $GITIGNORE_FILE with archive exclusion rules"
-else
-    echo "✓ Archive exclusion already present in .gitignore"
-fi
+# Step 4: Make sure temporary secrets are git-ignored
+# ---------------------------------------------------
+# Append PATTERN to FILE (creating it) unless it is already listed.
+# Args: $1 = .gitignore path, $2 = pattern.
+ensure_ignored() {
+    local file="$1" pattern="$2"
+    if ! grep -qxF "$pattern" "$file" 2>/dev/null; then
+        echo "$pattern" >> "$file"
+        echo "✓ Added '$pattern' to $file"
+    fi
+}
 
-# Ensure .gitignore excludes GPG key files
-if ! grep -q "^gpg_.*\.key$" "$GITIGNORE_FILE"; then
-    echo "Adding GPG key files exclusion to existing .gitignore..."
-    echo "gpg_*.key" >> "$GITIGNORE_FILE"
-    echo "✓ Updated $GITIGNORE_FILE with GPG key exclusion rules"
-fi
+# In the backup directory only the clear-text archive is ignored: the encrypted
+# archive and its hash are meant to be committed in the (private) project repo.
+ensure_ignored "$BACKUP_PATH/.gitignore" "_sensitive_datas.tar.xz"
 
-# Ensure .gitignore excludes SSH key files
-if ! grep -q "^ssh_.*\.key$" "$GITIGNORE_FILE"; then
-    echo "Adding SSH key files exclusion to existing .gitignore..."
-    echo "ssh_*.key" >> "$GITIGNORE_FILE"
-    echo "✓ Updated $GITIGNORE_FILE with SSH key exclusion rules"
-fi
+# Key material is staged in "_sensitive_datas/" while the archive is built. The
+# toolkit repository already ignores these patterns; this only matters for
+# copies of the toolkit that predate it.
+mkdir -p "$PROJECT_ROOT/_sensitive_datas"
+ensure_ignored "$PROJECT_ROOT/_sensitive_datas/.gitignore" "gpg_*.key"
+ensure_ignored "$PROJECT_ROOT/_sensitive_datas/.gitignore" "ssh_*.key"
 
 # Step 5: Encrypt the archive
 # ---------------------------
 echo "Encrypting archive with ${CIPHER_ALGO}..."
 if ! openssl enc -"${CIPHER_ALGO}" -a -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -salt -pass pass:"$CRYPTOKEN" \
-    -in _sensitive_datas/_sensitive_datas.tar.xz \
-    -out _sensitive_datas/_sensitive_datas.tar.xz.enc; then
+    -in "$BACKUP_PATH/_sensitive_datas.tar.xz" \
+    -out "$BACKUP_PATH/_sensitive_datas.tar.xz.enc"; then
     echo "ERROR: Encryption failed"
     # Don't delete the unencrypted file if encryption failed
     exit 1
@@ -270,13 +286,21 @@ fi
 # Step 6: Clean up unencrypted archive
 # ------------------------------------
 echo "Removing unencrypted archive for security..."
-rm _sensitive_datas/_sensitive_datas.tar.xz
+rm "$BACKUP_PATH/_sensitive_datas.tar.xz"
 
 # Step 7: Confirmation
 # -------------------
 echo "✓ Backup completed successfully!"
-echo "Encrypted backup saved as: _sensitive_datas/_sensitive_datas.tar.xz.enc"
+echo "Encrypted backup saved as: $BACKUP_PATH/_sensitive_datas.tar.xz.enc"
 echo "Algorithm used: ${CIPHER_ALGO} with PBKDF2 (${PBKDF2_ITERATIONS} iterations)"
+
+# Warn about a backup left at the pre-3.1.0 location: it is no longer updated,
+# so restoring from it later would silently bring back outdated data.
+if [ "$BACKUP_PATH" != "$PROJECT_ROOT/$LEGACY_DIR" ] && [ -f "$PROJECT_ROOT/$LEGACY_DIR/_sensitive_datas.tar.xz.enc" ]; then
+    echo "⚠️  A legacy backup still exists in $LEGACY_DIR/ and is NOT updated anymore."
+    echo "    Once you have checked the new one, remove it (and unstage it from git):"
+    echo "      rm $LEGACY_DIR/_sensitive_datas.tar.xz.enc $LEGACY_DIR/_sensitive_datas.tar.xz.sha256"
+fi
 
 # Clean up GPG key files for security
 echo "Removing temporary GPG key files for security..."

@@ -7,6 +7,34 @@ the project uses [Semantic Versioning](https://semver.org/).
 Bump `VERSION` in **all three scripts** and add an entry here for every release
 (CI fails if they disagree).
 
+## [3.1.0] - 2026-12-05
+
+### Changed
+- **Backups are now written to `_sensitive_datas_project/`** instead of
+  `_sensitive_datas/`. When the toolkit is installed as a git subtree,
+  `_sensitive_datas/` belongs to the toolkit repository and must not receive
+  project artifacts. The location can be changed with `BACKUP_DIR` (relative to
+  `PROJECT_ROOT`, or absolute).
+- `_sensitive_datas_project/.gitignore` only ignores the clear-text
+  `_sensitive_datas.tar.xz`: the encrypted archive and its `.sha256` are meant
+  to be committed in the (private) project repository.
+- `store_sensitive_datas` no longer edits the toolkit's own `.gitignore`
+  unless a pattern for the staged `ssh_*.key` / `gpg_*.key` files is missing.
+
+### Compatibility
+- **Archive format is unchanged** (same encryption, same internal paths), so
+  archives are interchangeable between 3.0.0 and 3.1.0 and with earlier
+  versions.
+- `restore_sensitive_datas` reads `_sensitive_datas_project/` first and falls
+  back to the legacy `_sensitive_datas/` location, so existing backups keep
+  working during the migration.
+- To read a new backup with an older `restore_sensitive_datas`, copy
+  `_sensitive_datas.tar.xz.enc` and `.sha256` into `_sensitive_datas/`.
+
+### Added
+- `store_sensitive_datas` warns when a stale backup remains in the legacy
+  location and prints the command to remove it. It never deletes it itself.
+
 ## [3.0.0] - 2026-12-05
 
 First release of the standalone repository. Earlier script versions were

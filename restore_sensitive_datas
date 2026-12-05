@@ -43,7 +43,8 @@
 # - CRYPTOKEN environment variable must be set for decryption (if encrypted)
 # - OpenSSL must be installed
 # - tar must be installed
-# - Encrypted backup file must exist: _sensitive_datas/_sensitive_datas.tar.xz.enc
+# - Encrypted backup file must exist: _sensitive_datas_project/_sensitive_datas.tar.xz.enc
+#   (backups made before 3.1.0 in _sensitive_datas/ are still found, see below)
 #
 # Usage:
 #   export PROJECT_ROOT="/path/to/project"
@@ -55,7 +56,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.0.0"
+VERSION="3.1.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -110,21 +111,40 @@ echo ""  # New line after user input
 # Navigate to home (safety measure)
 cd ~ || exit 1
 
-# Step 2: Ensure .gitignore excludes the archive
-# -----------------------------------------------
-GITIGNORE_FILE="$PROJECT_ROOT/_sensitive_datas/.gitignore"
-if [ ! -f "$GITIGNORE_FILE" ]; then
-    echo "Creating .gitignore file to exclude sensitive archive..."
-    # Ensure the directory exists
-    mkdir -p "$PROJECT_ROOT/_sensitive_datas"
-    echo "_sensitive_datas.tar.xz" > "$GITIGNORE_FILE"
-    echo "✓ Created $GITIGNORE_FILE with archive exclusion rules"
-elif ! grep -q "^_sensitive_datas\.tar\.xz$" "$GITIGNORE_FILE"; then
-    echo "Adding archive exclusion to existing .gitignore..."
-    echo "_sensitive_datas.tar.xz" >> "$GITIGNORE_FILE"
-    echo "✓ Updated $GITIGNORE_FILE with archive exclusion rules"
+# Step 2: Locate the archive and keep its clear-text copy out of git
+# ------------------------------------------------------------------
+# Since 3.1.0 backups live in BACKUP_DIR (default "_sensitive_datas_project"),
+# because "_sensitive_datas/" belongs to the toolkit repository. Older backups
+# were written in "_sensitive_datas/": they are used as a fallback so projects
+# can migrate at their own pace. The archive content is identical in both cases.
+BACKUP_DIR="${BACKUP_DIR:-_sensitive_datas_project}"
+LEGACY_DIR="_sensitive_datas"
+case "$BACKUP_DIR" in
+    /*) BACKUP_PATH="$BACKUP_DIR" ;;
+    *)  BACKUP_PATH="$PROJECT_ROOT/$BACKUP_DIR" ;;
+esac
+
+if [ -f "$BACKUP_PATH/_sensitive_datas.tar.xz.enc" ]; then
+    ARCHIVE_DIR="$BACKUP_PATH"
+elif [ -f "$PROJECT_ROOT/$LEGACY_DIR/_sensitive_datas.tar.xz.enc" ]; then
+    ARCHIVE_DIR="$PROJECT_ROOT/$LEGACY_DIR"
+    echo "⚠️  No backup in $BACKUP_PATH: using the legacy location $ARCHIVE_DIR"
+    echo "    Run store_sensitive_datas again to write the backup to the new location."
 else
-    echo "✓ Archive exclusion already present in .gitignore"
+    # Nothing found: keep the new location so the error message below points
+    # to where the file is expected.
+    ARCHIVE_DIR="$BACKUP_PATH"
+fi
+echo "Using archive directory: $ARCHIVE_DIR"
+
+# The decrypted archive is written next to the encrypted one; make sure git
+# never picks it up. The encrypted archive itself is intentionally not ignored.
+if [ -d "$ARCHIVE_DIR" ]; then
+    GITIGNORE_FILE="$ARCHIVE_DIR/.gitignore"
+    if ! grep -qxF "_sensitive_datas.tar.xz" "$GITIGNORE_FILE" 2>/dev/null; then
+        echo "_sensitive_datas.tar.xz" >> "$GITIGNORE_FILE"
+        echo "✓ Added '_sensitive_datas.tar.xz' to $GITIGNORE_FILE"
+    fi
 fi
 
 # Step 3: Decrypt the archive
@@ -143,22 +163,22 @@ fi
 
 # Perform the decryption (checked directly: a failure must stop the restore)
 if ! openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" "${DECRYPT_ARGS[@]}" \
-    -in "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz.enc" \
-    -out "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz"; then
+    -in "$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc" \
+    -out "$ARCHIVE_DIR/_sensitive_datas.tar.xz"; then
     echo "ERROR: Decryption failed!"
     echo "Possible causes:"
     echo "  - Wrong encryption key (CRYPTOKEN)"
     echo "  - Corrupted backup file"
-    echo "  - File not found: $PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz.enc"
+    echo "  - File not found: $ARCHIVE_DIR/_sensitive_datas.tar.xz.enc"
     exit 1
 fi
 
 # Step 4: Verify archive integrity
 # ----------------------------------
 echo "Verifying archive integrity..."
-if [ -f "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz.sha256" ]; then
-    EXPECTED_HASH=$(cat "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz.sha256")
-    ACTUAL_HASH=$(sha256sum "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | cut -d' ' -f1)
+if [ -f "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256" ]; then
+    EXPECTED_HASH=$(cat "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256")
+    ACTUAL_HASH=$(sha256sum "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | cut -d' ' -f1)
     
     if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
         echo "⚠️  WARNING: Archive integrity check FAILED!"
@@ -178,10 +198,10 @@ echo ""
 echo "=================================================================================="
 echo "✓ Decryption successful! Archive contents:"
 echo "=================================================================================="
-tar -tvJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz"
+tar -tvJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz"
 
 # If archive contains '..' components, use a safe per-file extraction into a temp dir
-if tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | grep -q '\.\.'; then
+if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q '\.\.'; then
     echo "⚠️ Archive contains '..' path components. Using safe per-file extraction method."
     SAFE_EXTRACT_DIR="$(mktemp -d)"
     echo "Extracting files to temporary directory: $SAFE_EXTRACT_DIR"
@@ -228,12 +248,12 @@ print(os.path.join(*parts) if parts else "")' -- "$entry")
             dir="."
         fi
         mkdir -p "$SAFE_EXTRACT_DIR/$dir"
-        if ! tar -xJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" -O -- "$entry" > "$SAFE_EXTRACT_DIR/$safe" 2>/dev/null; then
+        if ! tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -O -- "$entry" > "$SAFE_EXTRACT_DIR/$safe" 2>/dev/null; then
             echo "⚠️  Failed to extract '$entry' — skipping"
             rm -f "$SAFE_EXTRACT_DIR/$safe"
             continue
         fi
-    done < <(tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz")
+    done < <(tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz")
     echo "✓ Safe extraction complete. Files available in $SAFE_EXTRACT_DIR"
 else
     echo "✓ No suspicious path components detected"
@@ -247,11 +267,11 @@ echo "AUTOMATIC KEY RESTORATION"
 echo "=================================================================================="
 
 # Restore SSH keys
-if tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | grep -q "ssh_key_filename.txt"; then
+if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q "ssh_key_filename.txt"; then
     if [ -n "$SAFE_EXTRACT_DIR" ] && [ -f "$SAFE_EXTRACT_DIR/_sensitive_datas/ssh_key_filename.txt" ]; then
         SSH_KEY_FILENAME=$(cat "$SAFE_EXTRACT_DIR/_sensitive_datas/ssh_key_filename.txt")
     else
-        SSH_KEY_FILENAME=$(tar -xJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" -O "_sensitive_datas/ssh_key_filename.txt" 2>/dev/null)
+        SSH_KEY_FILENAME=$(tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -O "_sensitive_datas/ssh_key_filename.txt" 2>/dev/null)
     fi
     if [ -n "$SSH_KEY_FILENAME" ]; then
         TARGET_KEY="$HOME/.ssh/$SSH_KEY_FILENAME"
@@ -264,7 +284,7 @@ if tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | grep -q "s
             else
                 # Extract to temp dir first
                 mkdir -p /tmp/restore_ssh
-                tar -xJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" -C /tmp/restore_ssh "_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key"
+                tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C /tmp/restore_ssh "_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key"
                 mv /tmp/restore_ssh/_sensitive_datas/ssh_private.key "$TARGET_KEY"
                 mv /tmp/restore_ssh/_sensitive_datas/ssh_public.key "${TARGET_KEY}.pub"
                 rm -rf /tmp/restore_ssh
@@ -281,11 +301,11 @@ else
 fi
 
 # Restore GPG keys
-if tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | grep -q "gpg_key_id.txt"; then
+if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q "gpg_key_id.txt"; then
     if [ -n "$SAFE_EXTRACT_DIR" ] && [ -f "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_key_id.txt" ]; then
         GPG_KEY_ID=$(cat "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_key_id.txt")
     else
-        GPG_KEY_ID=$(tar -xJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" -O "_sensitive_datas/gpg_key_id.txt" 2>/dev/null)
+        GPG_KEY_ID=$(tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -O "_sensitive_datas/gpg_key_id.txt" 2>/dev/null)
     fi
     if [ -n "$GPG_KEY_ID" ] && ! gpg --list-keys "$GPG_KEY_ID" >/dev/null 2>&1; then
         echo "Restoring GPG key: $GPG_KEY_ID"
@@ -294,7 +314,7 @@ if tar -tf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" | grep -q "g
             gpg --import "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_private.key"
         else
             mkdir -p /tmp/restore_gpg
-            tar -xJf "$PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz" -C /tmp/restore_gpg "_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key"
+            tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C /tmp/restore_gpg "_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key"
             gpg --import /tmp/restore_gpg/_sensitive_datas/gpg_public.key
             gpg --import /tmp/restore_gpg/_sensitive_datas/gpg_private.key
             rm -rf /tmp/restore_gpg
@@ -346,8 +366,8 @@ echo "==========================================================================
 echo "To complete the restoration, run these commands manually:"
 echo ""
 echo "  cd $PROJECT_ROOT"
-echo "  tar -xvJf $PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz"
-echo "  rm $PROJECT_ROOT/_sensitive_datas/_sensitive_datas.tar.xz"
+echo "  tar -xvJf $ARCHIVE_DIR/_sensitive_datas.tar.xz"
+echo "  rm $ARCHIVE_DIR/_sensitive_datas.tar.xz"
 echo ""
 echo "WARNING: This will overwrite existing files with the same names!"
 echo "=================================================================================="
