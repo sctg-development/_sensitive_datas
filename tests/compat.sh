@@ -20,6 +20,14 @@ trap 'rm -rf "$WORK"' EXIT
 
 FAILED=0
 pass() { echo "  ok   - $1"; }
+skip() { echo "  skip - $1 ($2)"; }
+
+# Windows (Git Bash) has no POSIX permissions and no real symlinks: the checks
+# that depend on them are skipped there, everything else still runs.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+    *) IS_WINDOWS=0 ;;
+esac
 fail() { echo "  FAIL - $1"; FAILED=$((FAILED + 1)); }
 
 # check "<description>" <command...>: passes when the command succeeds.
@@ -37,6 +45,14 @@ absent() {
 # mode_of <file>: octal permissions (GNU stat first, BSD/macOS stat second).
 mode_of() {
     stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+# check_mode600 "<description>" <file>: passes when the file is readable and
+# writable by its owner only. Skipped on Windows.
+check_mode600() {
+    if [ "$IS_WINDOWS" -eq 1 ]; then skip "$1" "no POSIX permissions on Windows"
+    elif [ "$(mode_of "$2")" = 600 ]; then pass "$1"
+    else fail "$1"; fi
 }
 
 # new_project <name>: create a project with the toolkit scripts in
@@ -66,10 +82,10 @@ check "integrity hash verified"               grep -q "Archive integrity verifie
 check "archive content listed"                grep -q "worker/.dev.vars" <<<"$OUT"
 check "SSH private key restored"              grep -q "BEGIN OPENSSH PRIVATE KEY" "$HOME/.ssh/id_ed25519_fixture"
 check "SSH public key restored"               test -s "$HOME/.ssh/id_ed25519_fixture.pub"
-check "SSH private key mode is 600"           test "$(stat -c %a "$HOME/.ssh/id_ed25519_fixture" 2>/dev/null || stat -f %Lp "$HOME/.ssh/id_ed25519_fixture")" = 600
+check_mode600 "SSH private key mode is 600" "$HOME/.ssh/id_ed25519_fixture"
 check "git core.sshCommand configured"        grep -q "id_ed25519_fixture" <<<"$(git -C "$PROJECT" config --local core.sshCommand)"
 check "decrypted archive is KEPT (no auto-clean)" test -f "$PROJECT/_sensitive_datas/_sensitive_datas.tar.xz"
-check "decrypted archive mode is 600"         test "$(mode_of "$PROJECT/_sensitive_datas/_sensitive_datas.tar.xz")" = 600
+check_mode600 "decrypted archive mode is 600" "$PROJECT/_sensitive_datas/_sensitive_datas.tar.xz"
 check "manual decryption procedure printed"   grep -q "openssl enc -aes-256-cbc -a -d -pbkdf2 -iter 100000 -pass env:CRYPTOKEN" <<<"$OUT"
 absent "passphrase never printed by restore"  "$OUT" "$PASSPHRASE"
 
@@ -156,7 +172,7 @@ echo "A=1" > "$PROJECT/worker/.dev.vars"
 STORE_OUT="$(cd / && PROJECT_ROOT="$PROJECT" CRYPTOKEN="$PASSPHRASE" BACKUP_SSH=1 "$PROJECT/_sensitive_datas/store_sensitive_datas" 2>&1)"
 check "SSH key found from another directory"  grep -q "SSH key configured for backup" <<<"$STORE_OUT"
 check "no staged key left behind"             test -z "$(ls "$PROJECT"/_sensitive_datas/ssh_* 2>/dev/null)"
-check "encrypted backup mode is 600"          test "$(mode_of "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz.enc")" = 600
+check_mode600 "encrypted backup mode is 600" "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz.enc"
 check "clear-text archive removed after verification" test ! -e "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz"
 rm -f "$HOME/id_ed25519_cwd"
 run_restore
@@ -168,7 +184,11 @@ echo "A=1" > "$PROJECT/worker/.dev.vars"
 ln -s "$PROJECT" "$WORK/project-link"
 (cd "$WORK" && PROJECT_ROOT="$WORK/project-link" CRYPTOKEN="$PASSPHRASE" "$PROJECT/_sensitive_datas/store_sensitive_datas" >/dev/null 2>&1)
 run_restore
-check "archive path is relative"              grep -qE "[[:space:]]worker/\.dev\.vars$" <<<"$OUT"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+    skip "archive path is relative" "no real symlinks on Windows"
+else
+    check "archive path is relative"          grep -qE "[[:space:]]worker/\.dev\.vars$" <<<"$OUT"
+fi
 
 echo "== store: invalid PROJECT_ROOT fails before copying any key"
 new_project badroot
@@ -200,7 +220,7 @@ for mode in fail corrupt; do
     RC=$?
     check "[$mode] store exits non-zero"       test "$RC" -ne 0
     check "[$mode] clear-text archive kept"    test -s "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz"
-    check "[$mode] kept archive is mode 600"   test "$(mode_of "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz")" = 600
+    check_mode600 "[$mode] kept archive is mode 600" "$PROJECT/_sensitive_datas_project/_sensitive_datas.tar.xz"
     check "[$mode] user is told what to do"    grep -q "CLEAR-TEXT archive was KEPT" <<<"$STORE_OUT"
 done
 
