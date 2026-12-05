@@ -65,7 +65,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.2.0"
+VERSION="3.3.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -74,6 +74,19 @@ case "${1:-}" in
         exit 0
         ;;
 esac
+
+# Everything created by this script (decrypted archive, extracted keys) is
+# readable by the current user only: the decrypted archive holds secrets and
+# private keys, and the default umask (022) would make it world-readable.
+umask 077
+
+# SHA-256 command: "sha256sum" (Linux, Git Bash, Homebrew coreutils) or
+# "shasum -a 256" (stock macOS). Both print "<hash>  <file>".
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_CMD=(sha256sum)
+else
+    SHA256_CMD=(shasum -a 256)
+fi
 
 # Configuration Section
 # ====================
@@ -164,14 +177,16 @@ echo "Decrypting backup archive..."
 # The passphrase is deliberately never echoed: terminals and CI logs keep it.
 DECRYPT_ARGS=()
 if [ -n "$CRYPTOKEN" ]; then
-    DECRYPT_ARGS=(-pass "pass:$CRYPTOKEN")
+    # Passed through the environment ("-pass env:"), never on the command line
+    # where "ps" would show it. Supported by OpenSSL and LibreSSL.
+    DECRYPT_ARGS=(-pass env:CRYPTOKEN)
     echo "Using encryption key for decryption..."
 else
     echo "No encryption key provided - attempting unencrypted restore..."
 fi
 
 # Perform the decryption (checked directly: a failure must stop the restore)
-if ! openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" "${DECRYPT_ARGS[@]}" \
+if ! CRYPTOKEN="${CRYPTOKEN:-}" openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" "${DECRYPT_ARGS[@]}" \
     -in "$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc" \
     -out "$ARCHIVE_DIR/_sensitive_datas.tar.xz"; then
     echo "ERROR: Decryption failed!"
@@ -187,7 +202,7 @@ fi
 echo "Verifying archive integrity..."
 if [ -f "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256" ]; then
     EXPECTED_HASH=$(cat "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256")
-    ACTUAL_HASH=$(sha256sum "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | cut -d' ' -f1)
+    ACTUAL_HASH=$("${SHA256_CMD[@]}" "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | cut -d' ' -f1)
     
     if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
         echo "⚠️  WARNING: Archive integrity check FAILED!"
@@ -268,6 +283,22 @@ else
     echo "✓ No suspicious path components detected"
 fi
 
+# The key names below come from the archive content, so they are validated
+# before being used to build paths and commands.
+# - SSH key file name: it becomes "$HOME/.ssh/<name>" AND is embedded in the
+#   core.sshCommand git setting, which git runs through a shell. Only plain file
+#   names are accepted (no "/", no leading "-" or ".", no spaces or shell
+#   metacharacters).
+# - GPG key id: passed to gpg and git; options ("-...") and control characters
+#   are refused.
+# Args: $1 = value. Return 0 when acceptable.
+is_safe_key_filename() {
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._@+-]*$ ]]
+}
+is_safe_gpg_id() {
+    [[ -n "$1" && "$1" != -* && ! "$1" =~ [[:cntrl:]] ]]
+}
+
 # Step 6: Automatically restore keys if present and not already on system
 # -------------------------------------------------------------------------
 echo ""
@@ -282,6 +313,12 @@ if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q "ssh_key_filename.tx
     else
         SSH_KEY_FILENAME=$(tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -O "_sensitive_datas/ssh_key_filename.txt" 2>/dev/null)
     fi
+    if [ -n "$SSH_KEY_FILENAME" ] && ! is_safe_key_filename "$SSH_KEY_FILENAME"; then
+        # %q prints the value escaped, so it cannot inject terminal sequences.
+        printf '⚠️  SSH key NOT restored: unsafe file name in the backup: %q\n' "$SSH_KEY_FILENAME"
+        echo "    Extract it by hand from the decrypted archive if it is legitimate (see the manual procedure below)."
+        SSH_KEY_FILENAME=""
+    fi
     if [ -n "$SSH_KEY_FILENAME" ]; then
         TARGET_KEY="$HOME/.ssh/$SSH_KEY_FILENAME"
         if [ ! -f "$TARGET_KEY" ]; then
@@ -292,11 +329,13 @@ if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q "ssh_key_filename.tx
                 cp "$SAFE_EXTRACT_DIR/_sensitive_datas/ssh_public.key" "${TARGET_KEY}.pub"
             else
                 # Extract to temp dir first
-                mkdir -p /tmp/restore_ssh
-                tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C /tmp/restore_ssh "_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key"
-                mv /tmp/restore_ssh/_sensitive_datas/ssh_private.key "$TARGET_KEY"
-                mv /tmp/restore_ssh/_sensitive_datas/ssh_public.key "${TARGET_KEY}.pub"
-                rm -rf /tmp/restore_ssh
+                # Private, unpredictable directory (mktemp -d is mode 700): a fixed
+                # name in /tmp could be pre-created by another local user.
+                SSH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/restore_ssh.XXXXXX")"
+                tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C "$SSH_TMP" "_sensitive_datas/ssh_private.key" "_sensitive_datas/ssh_public.key"
+                mv "$SSH_TMP/_sensitive_datas/ssh_private.key" "$TARGET_KEY"
+                mv "$SSH_TMP/_sensitive_datas/ssh_public.key" "${TARGET_KEY}.pub"
+                rm -rf "$SSH_TMP"
             fi
             chmod 600 "$TARGET_KEY"
             chmod 644 "${TARGET_KEY}.pub"
@@ -316,17 +355,21 @@ if tar -tf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | grep -q "gpg_key_id.txt"; th
     else
         GPG_KEY_ID=$(tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -O "_sensitive_datas/gpg_key_id.txt" 2>/dev/null)
     fi
+    if [ -n "$GPG_KEY_ID" ] && ! is_safe_gpg_id "$GPG_KEY_ID"; then
+        printf '⚠️  GPG key NOT restored: unsafe key id in the backup: %q\n' "$GPG_KEY_ID"
+        GPG_KEY_ID=""
+    fi
     if [ -n "$GPG_KEY_ID" ] && ! gpg --list-keys "$GPG_KEY_ID" >/dev/null 2>&1; then
         echo "Restoring GPG key: $GPG_KEY_ID"
         if [ -n "$SAFE_EXTRACT_DIR" ] && [ -f "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_public.key" ]; then
             gpg --import "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_public.key"
             gpg --import "$SAFE_EXTRACT_DIR/_sensitive_datas/gpg_private.key"
         else
-            mkdir -p /tmp/restore_gpg
-            tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C /tmp/restore_gpg "_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key"
-            gpg --import /tmp/restore_gpg/_sensitive_datas/gpg_public.key
-            gpg --import /tmp/restore_gpg/_sensitive_datas/gpg_private.key
-            rm -rf /tmp/restore_gpg
+            GPG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/restore_gpg.XXXXXX")"
+            tar -xJf "$ARCHIVE_DIR/_sensitive_datas.tar.xz" -C "$GPG_TMP" "_sensitive_datas/gpg_public.key" "_sensitive_datas/gpg_private.key"
+            gpg --import "$GPG_TMP/_sensitive_datas/gpg_public.key"
+            gpg --import "$GPG_TMP/_sensitive_datas/gpg_private.key"
+            rm -rf "$GPG_TMP"
         fi
         echo "✓ GPG key restored successfully"
     else
@@ -368,15 +411,46 @@ echo "==========================================================================
 
 # Step 7: Provide restoration instructions
 # ----------------------------------------
+# NOTHING is deleted automatically here: the decrypted archive is the full
+# copy of the backup and is what you need to investigate a problem. The
+# procedure below only uses openssl and tar, so it also works without this
+# script (for example if it is broken or missing).
+ARCHIVE_ENC="$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc"
+ARCHIVE_TAR="$ARCHIVE_DIR/_sensitive_datas.tar.xz"
 echo ""
 echo "=================================================================================="
-echo "RESTORATION INSTRUCTIONS"
+echo "RESTORATION INSTRUCTIONS (manual / debug procedure)"
 echo "=================================================================================="
-echo "To complete the restoration, run these commands manually:"
+echo "The decrypted archive was KEPT (readable by you only, nothing is deleted for you):"
+echo "  $ARCHIVE_TAR"
+if [ -n "${SAFE_EXTRACT_DIR:-}" ]; then
+    echo "Safe extraction directory (also kept): $SAFE_EXTRACT_DIR"
+fi
 echo ""
-echo "  cd $PROJECT_ROOT"
-echo "  tar -xvJf $ARCHIVE_DIR/_sensitive_datas.tar.xz"
-echo "  rm $ARCHIVE_DIR/_sensitive_datas.tar.xz"
+echo "A. Decrypt by hand (same result as this script; works on Linux, macOS, Git Bash):"
+echo "     read -rs CRYPTOKEN && export CRYPTOKEN        # no shell-history entry"
+echo "     openssl enc -${CIPHER_ALGO} -a -d -pbkdf2 -iter ${PBKDF2_ITERATIONS} -pass env:CRYPTOKEN \\"
+echo "       -in \"$ARCHIVE_ENC\" \\"
+echo "       -out \"$ARCHIVE_TAR\""
+echo "   PowerShell: \$env:CRYPTOKEN = Read-Host; then the same openssl command on one line."
 echo ""
-echo "WARNING: This will overwrite existing files with the same names!"
+echo "B. Verify integrity (expected value is in the .sha256 file when it exists):"
+echo "     cat \"$ARCHIVE_ENC\".sha256 2>/dev/null || cat \"${ARCHIVE_TAR}.sha256\""
+echo "     sha256sum \"$ARCHIVE_TAR\"        # or: shasum -a 256 \"$ARCHIVE_TAR\""
+echo ""
+echo "C. List, then inspect without touching the project:"
+echo "     tar -tvJf \"$ARCHIVE_TAR\""
+echo "     mkdir -p /tmp/sd_inspect && tar -xvJf \"$ARCHIVE_TAR\" -C /tmp/sd_inspect"
+echo ""
+echo "D. Restore the project files (WARNING: overwrites existing files with the same names):"
+echo "     cd \"$PROJECT_ROOT\""
+echo "     tar -xvJf \"$ARCHIVE_TAR\""
+echo ""
+echo "E. When you are done, remove the clear-text copies yourself (they contain secrets):"
+echo "     rm \"$ARCHIVE_TAR\""
+echo "     rm -rf /tmp/sd_inspect${SAFE_EXTRACT_DIR:+ \"$SAFE_EXTRACT_DIR\"}"
+echo ""
+echo "If decryption fails: check the passphrase (typos, trailing newline), that the .enc"
+echo "file is complete, and that the parameters above match the ones used by the script"
+echo "that wrote the backup (all versions so far: ${CIPHER_ALGO}, PBKDF2, ${PBKDF2_ITERATIONS} iterations)."
 echo "=================================================================================="

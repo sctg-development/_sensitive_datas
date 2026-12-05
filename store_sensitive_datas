@@ -57,8 +57,9 @@
 #
 # Files to back up (so the script itself never has to be edited):
 #   _sensitive_datas_project/files_to_backup.txt, one path or glob per line,
-#   relative to PROJECT_ROOT; blank lines and "#" comments are ignored. See
-#   files_to_backup.txt.example. Without that file the list built into this
+#   relative to PROJECT_ROOT. Entries may be wrapped in single or double quotes
+#   (needed for names with spaces) and followed by a "#" comment. Blank lines
+#   and full-line comments are ignored. See files_to_backup.txt.example. Without that file the list built into this
 #   script (FILES_TO_BACKUP below) is used.
 #
 # Why a separate directory: when this toolkit is installed as a git subtree in
@@ -71,7 +72,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.2.0"
+VERSION="3.3.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -80,6 +81,20 @@ case "${1:-}" in
         exit 0
         ;;
 esac
+
+# Everything this script creates (clear-text archive, encrypted archive, hash,
+# staged key copies) is readable by the current user only. The clear-text
+# archive contains secrets and private keys: the default umask (022) would make
+# it world-readable while it exists.
+umask 077
+
+# SHA-256 command: "sha256sum" (Linux, Git Bash, Homebrew coreutils) or
+# "shasum -a 256" (stock macOS). Both print "<hash>  <file>".
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_CMD=(sha256sum)
+else
+    SHA256_CMD=(shasum -a 256)
+fi
 
 # Configuration Section
 # ====================
@@ -109,6 +124,40 @@ if [ -f "$SCRIPT_DIR/../.env" ]; then
     source "$SCRIPT_DIR/../.env"
     set +a
 fi
+
+# Step 1: Validate PROJECT_ROOT and move there
+# --------------------------------------------
+# This must happen before the SSH/GPG sections: they stage key copies with
+# relative paths ("_sensitive_datas/..."), which only make sense from the
+# project root. Doing it here also means an invalid PROJECT_ROOT fails before
+# any secret has been copied anywhere.
+if [ -z "${PROJECT_ROOT}" ]; then
+    echo "ERROR: PROJECT_ROOT is empty: $PROJECT_ROOT"
+    echo "Please set PROJECT_ROOT to the project root directory"
+    exit 1
+fi
+
+cd "$PROJECT_ROOT" || {
+    echo "ERROR: cannot enter PROJECT_ROOT: $PROJECT_ROOT"
+    exit 1
+}
+# Use the physical path (symlinks resolved). Paths below are computed with
+# "pwd -P" and made relative by stripping PROJECT_ROOT: if PROJECT_ROOT went
+# through a symlink (/tmp and /var on macOS, a linked workspace...) nothing was
+# stripped and the archive ended up with absolute paths such as
+# "private/var/.../ssh_private.key", which restore could not find.
+PROJECT_ROOT="$(pwd -P)"
+
+# Remove the staged key copies however the script ends (success, error, Ctrl-C).
+# They are only COPIES of keys that stay in ~/.ssh and in the GPG keyring, so
+# removing them never loses data. The clear-text ARCHIVE is deliberately NOT
+# removed here: after a failed encryption it is the only copy of the backup.
+cleanup_staged() {
+    rm -f "$PROJECT_ROOT"/_sensitive_datas/ssh_*.key "$PROJECT_ROOT"/_sensitive_datas/gpg_*.key \
+          "$PROJECT_ROOT/_sensitive_datas/ssh_key_filename.txt" "$PROJECT_ROOT/_sensitive_datas/gpg_key_id.txt"
+}
+trap cleanup_staged EXIT
+mkdir -p _sensitive_datas
 
 # Determine SSH key to backup
 if [ "${BACKUP_SSH}" = "1" ] || [ "${BACKUP_SSH}" = "true" ]; then
@@ -195,19 +244,6 @@ PBKDF2_ITERATIONS=100000
 # Main Script Logic
 # =============================================================================
 
-# Step 1: Validate environment variables
-# --------------------------------------
-if [ -z "${PROJECT_ROOT}" ]; then
-    echo "ERROR: PROJECT_ROOT is empty: $PROJECT_ROOT"
-    echo "Please set PROJECT_ROOT to the project root directory"
-    exit 1
-fi
-
-cd "$PROJECT_ROOT" || {
-    echo "ERROR: cannot enter PROJECT_ROOT: $PROJECT_ROOT"
-    exit 1
-}
-
 # Resolve the backup directory (absolute paths are used as is) and create it.
 case "$BACKUP_DIR" in
     /*) BACKUP_PATH="$BACKUP_DIR" ;;
@@ -218,21 +254,48 @@ mkdir -p "$BACKUP_PATH" || {
     exit 1
 }
 
+# Parse one line of files_to_backup.txt. Sets PARSED to the entry, or to "" when
+# the line must be skipped (blank, comment, unusable).
+#   .env                  # unquoted: ends at the first " #"
+#   ".env"   # comment    # double quotes
+#   'my file.txt'         # single quotes: spaces are kept
+# Inside quotes everything up to the matching quote is literal (including "#").
+# Globs (*, ?, [..]) are still expanded later. Args: $1 = raw line.
+parse_list_entry() {
+    local line="$1" q rest tail
+    PARSED=""
+    line=${line%$'\r'}                          # tolerate CRLF files
+    line="${line#"${line%%[![:space:]]*}"}"      # trim leading whitespace
+    case "$line" in ""|"#"*) return 0 ;; esac
+    q="${line:0:1}"
+    if [ "$q" = '"' ] || [ "$q" = "'" ]; then
+        rest="${line:1}"
+        case "$rest" in
+            *"$q"*) ;;
+            *) echo "WARNING: unterminated quote in files_to_backup.txt, line ignored: $line"; return 0 ;;
+        esac
+        PARSED="${rest%%"$q"*}"
+        tail="${rest#*"$q"}"
+        tail="${tail#"${tail%%[![:space:]]*}"}"
+        case "$tail" in
+            ""|"#"*) ;;
+            *) echo "WARNING: text after the closing quote is ignored: $tail" ;;
+        esac
+    else
+        line="${line%%[[:space:]]#*}"            # drop an inline comment
+        PARSED="${line%"${line##*[![:space:]]}"}" # trim trailing whitespace
+    fi
+}
+
 # Load the list of files to back up from the project, if provided. The file
-# replaces the built-in list. Format: one path or glob per line, relative to
-# PROJECT_ROOT; surrounding whitespace is trimmed; blank lines and lines
-# starting with "#" are ignored. Entries are split on whitespace by the glob
-# expansion below, so avoid spaces in names. It always lives in PROJECT_DIR,
-# even when BACKUP_DIR points elsewhere.
+# replaces the built-in list. Format: see parse_list_entry above. The file
+# always lives in PROJECT_DIR, even when BACKUP_DIR points elsewhere.
 FILES_LIST="$PROJECT_ROOT/$PROJECT_DIR/files_to_backup.txt"
 if [ -f "$FILES_LIST" ]; then
     FILES_TO_BACKUP=()
     while IFS= read -r entry || [ -n "$entry" ]; do
-        entry=${entry%$'\r'}                      # tolerate CRLF files
-        entry="${entry#"${entry%%[![:space:]]*}"}" # trim leading whitespace
-        entry="${entry%"${entry##*[![:space:]]}"}" # trim trailing whitespace
-        case "$entry" in ""|"#"*) continue ;; esac
-        FILES_TO_BACKUP+=("$entry")
+        parse_list_entry "$entry"
+        [ -n "$PARSED" ] && FILES_TO_BACKUP+=("$PARSED")
     done < "$FILES_LIST"
     echo "Using the file list from $PROJECT_DIR/files_to_backup.txt (${#FILES_TO_BACKUP[@]} entries)"
 else
@@ -244,14 +307,22 @@ FILES_TO_BACKUP+=("${STAGED_FILES[@]}")
 # Sanitize FILES_TO_BACKUP: expand globs and produce relative paths (no '..')
 sanitized_files=()
 shopt -s nullglob
+OLD_IFS="$IFS"
 for pattern in "${FILES_TO_BACKUP[@]}"; do
+    matched=0
+    # Empty IFS: the unquoted expansion below still expands globs but no longer
+    # splits on spaces, so quoted entries with spaces stay in one piece.
+    IFS=
     for f in $pattern; do
         if [ -e "$f" ]; then
             abs="$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"
             rel="${abs#"$PROJECT_ROOT"/}"
             sanitized_files+=("$rel")
+            matched=1
         fi
     done
+    IFS="$OLD_IFS"
+    [ "$matched" -eq 0 ] && echo "  (not found, skipped) $pattern"
 done
 shopt -u nullglob
 
@@ -266,6 +337,22 @@ if [ -z "${CRYPTOKEN}" ]; then
     echo "Please set CRYPTOKEN to your encryption passphrase"
     exit 1
 fi
+
+# Printed when the encrypted backup could not be produced or verified. The
+# clear-text archive is kept on purpose (restricted permissions): it may be the
+# only copy of the data. Args: none.
+keep_clear_text_notice() {
+    echo ""
+    echo "The CLEAR-TEXT archive was KEPT so that no data is lost:"
+    echo "  $BACKUP_PATH/_sensitive_datas.tar.xz   (readable by you only)"
+    echo "It contains secrets. Once you have fixed the problem:"
+    echo "  - run this script again (it rebuilds the archive), or encrypt it by hand:"
+    echo "      read -rs CRYPTOKEN && export CRYPTOKEN"
+    echo "      openssl enc -${CIPHER_ALGO} -a -pbkdf2 -iter ${PBKDF2_ITERATIONS} -salt -pass env:CRYPTOKEN \\"
+    echo "        -in \"$BACKUP_PATH/_sensitive_datas.tar.xz\" -out \"$BACKUP_PATH/_sensitive_datas.tar.xz.enc\""
+    echo "  - then delete the clear-text archive yourself:"
+    echo "      rm \"$BACKUP_PATH/_sensitive_datas.tar.xz\""
+}
 
 # Step 2: Create compressed archive
 # ---------------------------------
@@ -283,7 +370,7 @@ fi
 # Step 3: Calculate integrity hash
 # -----------------------------------
 echo "Calculating SHA256 integrity hash..."
-ARCHIVE_HASH=$(sha256sum "$BACKUP_PATH/_sensitive_datas.tar.xz" | cut -d' ' -f1)
+ARCHIVE_HASH=$("${SHA256_CMD[@]}" "$BACKUP_PATH/_sensitive_datas.tar.xz" | cut -d' ' -f1)
 echo "$ARCHIVE_HASH" > "$BACKUP_PATH/_sensitive_datas.tar.xz.sha256"
 echo "✓ Integrity hash saved: $ARCHIVE_HASH"
 
@@ -312,17 +399,37 @@ ensure_ignored "$PROJECT_ROOT/_sensitive_datas/.gitignore" "ssh_*.key"
 
 # Step 5: Encrypt the archive
 # ---------------------------
+# The passphrase is given to openssl through the environment ("-pass env:"),
+# not on the command line, so it never shows up in the process list. "-pass
+# env:" works with OpenSSL and LibreSSL (macOS), on Linux and in Git Bash.
+# Prefixing the variable makes it visible to openssl even if CRYPTOKEN was set
+# without being exported. Parameters must never change without keeping the old
+# ones readable by restore_sensitive_datas.
 echo "Encrypting archive with ${CIPHER_ALGO}..."
-if ! openssl enc -"${CIPHER_ALGO}" -a -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -salt -pass pass:"$CRYPTOKEN" \
+if ! CRYPTOKEN="$CRYPTOKEN" openssl enc -"${CIPHER_ALGO}" -a -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -salt -pass env:CRYPTOKEN \
     -in "$BACKUP_PATH/_sensitive_datas.tar.xz" \
     -out "$BACKUP_PATH/_sensitive_datas.tar.xz.enc"; then
     echo "ERROR: Encryption failed"
-    # Don't delete the unencrypted file if encryption failed
+    keep_clear_text_notice
     exit 1
 fi
 
-# Step 6: Clean up unencrypted archive
-# ------------------------------------
+# Step 6: Check the encrypted file really decrypts to the archive
+# ---------------------------------------------------------------
+# Only then is the clear-text archive removed. A truncated or unreadable
+# backup would otherwise be discovered on the day it is needed.
+echo "Verifying the encrypted backup (test decryption)..."
+VERIFY_HASH=$(CRYPTOKEN="$CRYPTOKEN" openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -pass env:CRYPTOKEN \
+    -in "$BACKUP_PATH/_sensitive_datas.tar.xz.enc" 2>/dev/null | "${SHA256_CMD[@]}" | cut -d' ' -f1)
+if [ "$VERIFY_HASH" != "$ARCHIVE_HASH" ]; then
+    echo "ERROR: the encrypted backup does not decrypt to the original archive"
+    keep_clear_text_notice
+    exit 1
+fi
+echo "✓ Test decryption matches the archive"
+
+# Step 6b: Clean up the clear-text archive (the encrypted copy is verified)
+# -------------------------------------------------------------------------
 echo "Removing unencrypted archive for security..."
 rm "$BACKUP_PATH/_sensitive_datas.tar.xz"
 

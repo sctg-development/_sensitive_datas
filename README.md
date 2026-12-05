@@ -83,16 +83,24 @@ git subtree pull --prefix=_sensitive_datas https://github.com/sctg-development/_
 
 ```bash
 export PROJECT_ROOT="/path/to/project"
-export CRYPTOKEN="a-long-random-passphrase"   # never commit it
-BACKUP_SSH=1 BACKUP_GPG=1 ./_sensitive_datas/store_sensitive_datas
+read -rs CRYPTOKEN && export CRYPTOKEN          # a long random passphrase; never commit it
+BACKUP_SSH=1 BACKUP_GPG=1 ./_sensitive_datas/store_sensitive_datas   # can be run from any directory
 ./_sensitive_datas/restore_sensitive_datas
 ```
 
 - List the files of your project in `_sensitive_datas_project/files_to_backup.txt`
-  (one path or glob per line, `#` for comments; start from
-  [files_to_backup.txt.example](files_to_backup.txt.example)). The script itself
-  is never edited, so toolkit updates do not conflict with your list. Without
-  that file, the list built into the script is used.
+  (start from [files_to_backup.txt.example](files_to_backup.txt.example)). The
+  script itself is never edited, so toolkit updates do not conflict with your
+  list. Without that file, the list built into the script is used. Format:
+
+  ```text
+  ".env"                      # double quotes, with a comment
+  '.dev.vars'                 # single quotes
+  .wrangler                   # bare entry
+  'my notes/secrets.txt'      # quotes allow spaces
+  "config/*.local"            # globs work too
+  # full-line comments and blank lines are ignored
+  ```
 - `BACKUP_SSH=1` backs up the key referenced by `core.sshCommand` (`-i <key>`),
   `BACKUP_GPG=1` the key referenced by `user.signingkey`.
 - The encrypted archive and its `.sha256` are written to
@@ -118,6 +126,62 @@ Older versions wrote the backup inside `_sensitive_datas/`. Nothing breaks:
 
 The archive format did not change. To open a new backup with an older
 `restore_sensitive_datas`, copy the two files into `_sensitive_datas/`.
+
+## Manual decryption (debug procedure)
+
+`restore_sensitive_datas` never deletes anything: it keeps the decrypted archive
+(`_sensitive_datas.tar.xz`, readable by you only) and prints these steps at the
+end. They need only `openssl` and `tar`, so they work even if the scripts are
+broken or missing. Parameters are the same for every version so far
+(`aes-256-cbc`, PBKDF2, 100000 iterations).
+
+```bash
+cd /path/to/project
+read -rs CRYPTOKEN && export CRYPTOKEN       # prompt, no shell-history entry
+
+# 1. decrypt
+openssl enc -aes-256-cbc -a -d -pbkdf2 -iter 100000 -pass env:CRYPTOKEN \
+  -in _sensitive_datas_project/_sensitive_datas.tar.xz.enc \
+  -out _sensitive_datas_project/_sensitive_datas.tar.xz
+
+# 2. verify integrity (compare with the .sha256 file when there is one)
+cat _sensitive_datas_project/_sensitive_datas.tar.xz.sha256
+sha256sum _sensitive_datas_project/_sensitive_datas.tar.xz   # macOS: shasum -a 256
+
+# 3. list, then inspect without touching the project
+tar -tvJf _sensitive_datas_project/_sensitive_datas.tar.xz
+mkdir -p /tmp/sd_inspect && tar -xvJf _sensitive_datas_project/_sensitive_datas.tar.xz -C /tmp/sd_inspect
+
+# 4. restore the files (overwrites existing files with the same names)
+tar -xvJf _sensitive_datas_project/_sensitive_datas.tar.xz
+
+# 5. clean up the clear-text copies yourself: they contain secrets
+rm _sensitive_datas_project/_sensitive_datas.tar.xz
+rm -rf /tmp/sd_inspect
+```
+
+Backups made before 3.1.0 live in `_sensitive_datas/` instead of
+`_sensitive_datas_project/`; use that folder in the paths above. In PowerShell
+set the passphrase with `$env:CRYPTOKEN = Read-Host`. If decryption fails, check
+the passphrase first (typo, trailing newline), then that the `.enc` file is
+complete.
+
+## Security notes
+
+- Every file the scripts create (clear-text archive, decrypted archive, encrypted
+  archive, staged keys) is readable by you only (`umask 077`).
+- The passphrase is passed to `openssl` through the environment, never on the
+  command line, and is never printed.
+- `store_sensitive_datas` decrypts its own output and compares it with the
+  archive before deleting the clear-text archive; if anything fails the
+  clear-text archive is kept (mode 600) and the script tells you what to do.
+- `restore_sensitive_datas` deletes nothing. You remove the decrypted archive
+  once you are done (step 5 above).
+- Key names read from a backup are validated before use; unsafe ones are refused.
+- The passphrase is the weak point if the encrypted archive leaks (PBKDF2 with
+  100000 iterations): use a long random one and a private repository.
+- Do not type `CRYPTOKEN=... ./store_sensitive_datas` on the command line: it
+  ends up in your shell history. Use `read -rs CRYPTOKEN && export CRYPTOKEN`.
 
 ## Compatibility guarantee
 

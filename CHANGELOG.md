@@ -7,6 +7,53 @@ the project uses [Semantic Versioning](https://semver.org/).
 Bump `VERSION` in **all three scripts** and add an entry here for every release
 (CI fails if they disagree).
 
+## [3.3.0] - 2026-12-05
+
+Security hardening. `restore_sensitive_datas` still restores every backup written
+by earlier versions (CI keeps checking it against frozen legacy backups).
+
+### Security
+- **Restricted permissions:** both scripts run with `umask 077`. The clear-text
+  archive, the decrypted archive, the encrypted archive and the staged key
+  copies are readable by the current user only (they used to be `644`).
+- **The passphrase no longer appears in the process list:** `openssl` receives
+  it with `-pass env:CRYPTOKEN` instead of `-pass pass:...` (supported by
+  OpenSSL and LibreSSL on Linux, macOS and Git Bash). The derivation is the same,
+  so old and new backups are interchangeable.
+- `restore_sensitive_datas` extracts keys into a private `mktemp -d` directory
+  instead of the predictable `/tmp/restore_ssh` and `/tmp/restore_gpg`, which
+  another local user could pre-create to capture a private key.
+- **Key names read from the archive are validated.** The SSH key file name must
+  be a plain file name (it is used in a path and in `core.sshCommand`, which git
+  runs through a shell); the GPG key id may not start with `-` or contain control
+  characters. Unsafe values are refused with a warning, nothing is written.
+
+### Changed
+- **Nothing is deleted automatically by `restore_sensitive_datas`.** The
+  decrypted archive is kept (mode 600) and the script now prints a complete
+  manual procedure (decrypt with `openssl`, verify the hash, list, inspect,
+  restore, clean up) that works without the script. The same procedure is in the
+  README.
+- `store_sensitive_datas` checks that the encrypted file decrypts to the original
+  archive **before** deleting the clear-text archive. If encryption or that
+  check fails, the clear-text archive is kept (mode 600) and the script explains
+  how to finish by hand. Staged key copies (they are only copies) are removed
+  on any exit, including errors and Ctrl-C.
+- `files_to_backup.txt` accepts `'single'` and `"double"` quoted entries, so
+  names with spaces work, and trailing `# comments`. Entries that match nothing
+  are reported. Entries are no longer split on spaces.
+- `sha256sum` is no longer required: `shasum -a 256` is used when it is missing
+  (stock macOS).
+
+### Fixed
+- `store_sensitive_datas` produced archives with absolute paths (for example
+  `private/var/.../ssh_private.key`) when `PROJECT_ROOT` went through a symlink,
+  such as `/tmp` or `/var` on macOS. Keys in such a backup were not restored
+  automatically. `PROJECT_ROOT` is now resolved to its physical path.
+- `BACKUP_SSH=1` / `BACKUP_GPG=1` only worked when the script was started from
+  the project root, and left key copies behind when `PROJECT_ROOT` was invalid.
+  The script now moves to `PROJECT_ROOT` before staging anything.
+
 ## [3.2.0] - 2026-12-05
 
 ### Added

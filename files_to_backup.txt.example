@@ -4,11 +4,21 @@
 # and adapt it. It replaces the list built into the script, so the script never
 # needs to be edited and toolkit updates do not conflict with your changes.
 #
+# Format
 # - One path or glob per line, relative to PROJECT_ROOT.
-# - Blank lines and lines starting with "#" are ignored.
-# - Avoid spaces in names (entries are split on whitespace by glob expansion).
+# - Entries may be written bare, 'single-quoted' or "double-quoted". Quote
+#   names containing spaces.
+# - A "#" starts a comment: on its own line, or after an entry (bare entries
+#   end at the first " #"). Inside quotes a "#" is part of the name.
+# - Globs (*, ?, [...]) work, also inside quotes.
+# - Entries that match nothing are reported and skipped.
 # - SSH/GPG keys are not listed here: use BACKUP_SSH=1 / BACKUP_GPG=1.
 
-worker/.env
-worker/.dev.vars
-worker/.wrangler
+".env"                      # Environment variables
+".wrangler"                 # Cloudflare Wrangler state
+".vscode"
+".dev.vars"
+"sample_request.sh"
+"sample_forwarded_request.sh"
+'my notes/secrets.txt'      # quotes allow spaces
+"config/*.local"            # globs are expanded
