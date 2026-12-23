@@ -30,8 +30,8 @@ must be fetchable *before* it exists. SSH is fine if you never need that.
 ```bash
 # Add it to a project (pin a released version)
 git submodule add https://github.com/sctg-development/_sensitive_datas.git _sensitive_datas
-git -C _sensitive_datas checkout v3.2.0
-git add .gitmodules _sensitive_datas && git commit -m "chore: add _sensitive_datas toolkit v3.2.0"
+git -C _sensitive_datas checkout v3.3.0
+git add .gitmodules _sensitive_datas && git commit -m "chore: add _sensitive_datas toolkit v3.3.0"
 
 # Same thing over SSH
 git submodule add git@github.com:sctg-development/_sensitive_datas.git _sensitive_datas
