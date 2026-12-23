@@ -28,6 +28,9 @@ post-quantum keys. **Breaking:** versions before 4.0.0 cannot read the new
   authenticated encryption instead of PBKDF2 and AES-CBC.
 - The backup is `_sensitive_datas.tar.xz.age`. No `.sha256` is written: age detects
   any modification, and `restore_sensitive_datas` then stops instead of warning.
+- `store_sensitive_datas` declares the backup as binary in
+  `_sensitive_datas_project/.gitattributes` (commit it too), so that git on
+  Windows never alters it.
 - The previous backup is replaced only once the new one is proven readable.
 - The scripts need `lib/age.sh`: install the whole toolkit, not single files.
 

@@ -1,0 +1,4 @@
+# age files are binary, but git guesses from the content and takes some small
+# ones for text. On Windows it would then rewrite their line endings, and age
+# would refuse them as modified.
+*.age -text -diff

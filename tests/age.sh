@@ -112,6 +112,8 @@ check "second init does not duplicate"        test "$(grep -c '^age1pq1' "$PROJE
 run_store
 check "store needs no passphrase"             test "$RC" -eq 0
 check "backup is post-quantum"                grep -aq "^-> mlkem768x25519 " "$PROJECT/$BACKUP"
+# Otherwise git on Windows may convert "line endings" inside the encrypted data.
+check "git never converts the backup"         grep -q "text: unset" <<<"$(git -C "$PROJECT" check-attr text -- "$BACKUP")"
 run_restore ""
 check "restore needs no passphrase"           test "$RC" -eq 0
 check "content is listed"                     grep -q "worker/.dev.vars" <<<"$OUT"

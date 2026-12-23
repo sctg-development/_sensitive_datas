@@ -462,6 +462,15 @@ ensure_ignored() {
 # archive is meant to be committed in the (private) project repo.
 ensure_ignored "$BACKUP_PATH/.gitignore" "_sensitive_datas.tar.xz"
 
+# git guesses whether a file is binary and takes some small .age files for text.
+# With core.autocrlf (default on Windows) it would then rewrite bytes that look
+# like line endings, and age would refuse the backup. Declare it binary.
+ATTRIBUTES="$BACKUP_PATH/.gitattributes"
+if ! grep -qxF "_sensitive_datas.tar.xz.age -text -diff" "$ATTRIBUTES" 2>/dev/null; then
+    # The leading blank line protects a file with no final newline.
+    printf '\n%s\n' "_sensitive_datas.tar.xz.age -text -diff" >> "$ATTRIBUTES"
+fi
+
 # Key material is staged in "_sensitive_datas/" while the archive is built. The
 # toolkit repository already ignores these patterns; this only matters for
 # copies of the toolkit that predate it.

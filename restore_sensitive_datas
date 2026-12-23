@@ -125,7 +125,7 @@ fi
 
 # Step 1: Validate PROJECT_ROOT
 # -----------------------------
-if [ ! -n "$PROJECT_ROOT" ]; then
+if [ -z "$PROJECT_ROOT" ]; then
     echo "INFO: PROJECT_ROOT environment variable not set"
     echo "For restoring in a cloned repository, set PROJECT_ROOT to the project root directory"
     echo "Example: export PROJECT_ROOT=\"/path/to/project\""
