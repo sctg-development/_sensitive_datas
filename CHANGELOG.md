@@ -4,8 +4,32 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/).
 
-Bump `VERSION` in **all three scripts** and add an entry here for every release
+Bump `VERSION` in **all four scripts** and add an entry here for every release
 (CI fails if they disagree).
+
+## [4.0.0] - 2026-12-23
+
+Backups are now encrypted with [age](https://age-encryption.org), with
+post-quantum keys. **Breaking:** versions before 4.0.0 cannot read the new
+`.age` backups. `restore_sensitive_datas` still restores every older backup.
+
+### Added
+- `init_sensitive_keys` creates a hybrid ML-KEM-768 + X25519 key per person and
+  lists it in `_sensitive_datas_project/recipients.txt`. No more shared secret.
+  `--recovery` adds a passphrase-protected spare key, stored in the project.
+- age is detected, and downloaded when missing or too old: Linux, macOS and
+  Windows, amd64 and arm64. The SHA-256 of each archive is pinned in
+  `lib/age.sh`. `SENSITIVE_DATAS_NO_DOWNLOAD=1` forbids the download.
+- `store_sensitive_datas` lists the keys able to read the backup and asks for
+  approval when the list changed since the last backup on this machine.
+
+### Changed
+- Without `recipients.txt`, `CRYPTOKEN` still works, now with scrypt and
+  authenticated encryption instead of PBKDF2 and AES-CBC.
+- The backup is `_sensitive_datas.tar.xz.age`. No `.sha256` is written: age detects
+  any modification, and `restore_sensitive_datas` then stops instead of warning.
+- The previous backup is replaced only once the new one is proven readable.
+- The scripts need `lib/age.sh`: install the whole toolkit, not single files.
 
 ## [3.3.0] - 2026-12-05
 

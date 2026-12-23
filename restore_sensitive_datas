@@ -31,8 +31,8 @@
 # The restore process:
 # 1. Validates PROJECT_ROOT environment variable
 # 2. Ensures .gitignore excludes the archive from version control
-# 3. Decrypts the AES-256-CBC encrypted archive
-# 4. Verifies archive integrity using SHA256 hash
+# 3. Decrypts the archive: age format, or AES-256-CBC for backups before 4.0.0
+# 4. Verifies archive integrity (built into age; SHA256 file for old backups)
 # 5. Lists the contents of the decrypted archive
 # 6. Automatically restores SSH/GPG keys if present and not already on system
 # 7. Configures Git local settings to use the restored keys
@@ -40,12 +40,14 @@
 #
 # Requirements:
 # - PROJECT_ROOT environment variable must be set
-# - CRYPTOKEN environment variable must be set for decryption (if encrypted)
-# - OpenSSL must be installed
+# - to decrypt, depending on how the backup was made: your private key
+#   (AGE_IDENTITY or the default path), the recovery key passphrase, or CRYPTOKEN
+# - age for .age backups (downloaded if needed), OpenSSL for older .enc backups
 # - tar must be installed
 # - Encrypted backup file must exist, looked up in this order:
-#     1. $BACKUP_DIR (relative to PROJECT_ROOT, or absolute) when set;
-#     2. _sensitive_datas_project/_sensitive_datas.tar.xz.enc;
+#     1. _sensitive_datas.tar.xz.age in $BACKUP_DIR (relative to PROJECT_ROOT,
+#        or absolute; default _sensitive_datas_project);
+#     2. _sensitive_datas.tar.xz.enc in the same directory;
 #     3. _sensitive_datas/_sensitive_datas.tar.xz.enc (historical location).
 #
 # COMPATIBILITY POLICY (this script only): it must always be able to restore a
@@ -57,7 +59,7 @@
 #
 # Usage:
 #   export PROJECT_ROOT="/path/to/project"
-#   export CRYPTOKEN="your-encryption-key"  # Only if backup was encrypted
+#   export CRYPTOKEN="your-passphrase"      # Only for passphrase backups
 #   ./restore_sensitive_datas
 #
 # Note: This script decrypts, shows contents, automatically restores keys, configures Git, and provides manual restoration instructions for other files.
@@ -65,7 +67,7 @@
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.3.0"
+VERSION="4.0.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -91,13 +93,10 @@ fi
 # Configuration Section
 # ====================
 
-# Encryption configuration (must match store_sensitive_datas)
-# AES-256-CBC with PBKDF2 provides strong encryption with key derivation
-# Note: AES-GCM would be preferred for authenticated encryption, but may not be
-# supported in all OpenSSL versions. AES-CBC with PBKDF2 is widely compatible.
+# Parameters of the OLD format (.enc, written before 4.0.0). Frozen: changing
+# them would make every old backup unreadable.
 CIPHER_ALGO="aes-256-cbc"
 
-# PBKDF2 iterations for key derivation (must match encryption settings)
 PBKDF2_ITERATIONS=100000
 
 # =============================================================================
@@ -112,6 +111,16 @@ if [ -f "$SCRIPT_DIR/../.env" ]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/../.env"
     set +a
+fi
+
+# Loaded before the "cd" below: a relative AGE_IDENTITY refers to the directory
+# the user is in. A missing library is only an error for .age backups (checked
+# later), so a lone copy of this script can still restore old ones.
+IDENTITY=""
+if [ -f "$SCRIPT_DIR/lib/age.sh" ]; then
+    # shellcheck source=lib/age.sh
+    source "$SCRIPT_DIR/lib/age.sh"
+    IDENTITY="$(sd_identity_path)"
 fi
 
 # Step 1: Validate PROJECT_ROOT
@@ -146,7 +155,13 @@ case "$BACKUP_DIR" in
     *)  BACKUP_PATH="$PROJECT_ROOT/$BACKUP_DIR" ;;
 esac
 
-if [ -f "$BACKUP_PATH/_sensitive_datas.tar.xz.enc" ]; then
+# FORMAT is "age" (4.0.0 and later) or "openssl". The age file wins when both
+# exist, because store no longer updates the other one.
+FORMAT=openssl
+if [ -f "$BACKUP_PATH/_sensitive_datas.tar.xz.age" ]; then
+    ARCHIVE_DIR="$BACKUP_PATH"
+    FORMAT=age
+elif [ -f "$BACKUP_PATH/_sensitive_datas.tar.xz.enc" ]; then
     ARCHIVE_DIR="$BACKUP_PATH"
 elif [ -f "$PROJECT_ROOT/$LEGACY_DIR/_sensitive_datas.tar.xz.enc" ]; then
     ARCHIVE_DIR="$PROJECT_ROOT/$LEGACY_DIR"
@@ -167,40 +182,99 @@ if [ -d "$ARCHIVE_DIR" ]; then
         echo "_sensitive_datas.tar.xz" >> "$GITIGNORE_FILE"
         echo "✓ Added '_sensitive_datas.tar.xz' to $GITIGNORE_FILE"
     fi
+    # Same for the temporary output of age: Ctrl-C could leave it behind.
+    if ! grep -qxF "_sensitive_datas.tar.xz.partial" "$GITIGNORE_FILE" 2>/dev/null; then
+        echo "_sensitive_datas.tar.xz.partial" >> "$GITIGNORE_FILE"
+    fi
 fi
 
 # Step 3: Decrypt the archive
 # ---------------------------
 echo "Decrypting backup archive..."
 
-# Build the decryption arguments as an array (no word splitting issues).
-# The passphrase is deliberately never echoed: terminals and CI logs keep it.
-DECRYPT_ARGS=()
-if [ -n "$CRYPTOKEN" ]; then
-    # Passed through the environment ("-pass env:"), never on the command line
-    # where "ps" would show it. Supported by OpenSSL and LibreSSL.
-    DECRYPT_ARGS=(-pass env:CRYPTOKEN)
-    echo "Using encryption key for decryption..."
-else
-    echo "No encryption key provided - attempting unencrypted restore..."
-fi
+# Decrypt an age backup, trying in order what this machine can offer.
+# Args: $1 = input, $2 = output. Returns 1 when nothing could decrypt it.
+decrypt_age() {
+    local recovery="$PROJECT_ROOT/_sensitive_datas_project/$SD_RECOVERY_NAME"
+    if sd_is_passphrase_file "$1"; then
+        if [ -z "$CRYPTOKEN" ]; then
+            echo "ERROR: this backup needs a passphrase: set CRYPTOKEN"
+            return 1
+        fi
+        # Through the environment, never on the command line ("ps" shows it).
+        AGE_PASSPHRASE="$CRYPTOKEN" age -d -j batchpass -o "$2" "$1"
+        return
+    fi
+    if [ -f "$IDENTITY" ]; then
+        echo "Using your private key: $IDENTITY"
+        age -d -i "$IDENTITY" -o "$2" "$1" && return 0
+    else
+        echo "No private key at $IDENTITY"
+    fi
+    # Typical case: new machine, only the repository is available. age asks for
+    # the passphrase on the terminal.
+    if [ -f "$recovery" ]; then
+        echo "Trying the recovery key of the project (its passphrase will be asked)..."
+        age -d -i "$recovery" -o "$2" "$1" && return 0
+    fi
+    return 1
+}
 
-# Perform the decryption (checked directly: a failure must stop the restore)
-if ! CRYPTOKEN="${CRYPTOKEN:-}" openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" "${DECRYPT_ARGS[@]}" \
-    -in "$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc" \
-    -out "$ARCHIVE_DIR/_sensitive_datas.tar.xz"; then
-    echo "ERROR: Decryption failed!"
-    echo "Possible causes:"
-    echo "  - Wrong encryption key (CRYPTOKEN)"
-    echo "  - Corrupted backup file"
-    echo "  - File not found: $ARCHIVE_DIR/_sensitive_datas.tar.xz.enc"
-    exit 1
+if [ "$FORMAT" = age ]; then
+    if [ -z "$IDENTITY" ]; then
+        echo "ERROR: $SCRIPT_DIR/lib/age.sh is missing: install the whole toolkit"
+        exit 1
+    fi
+    ensure_age || exit 1
+    # age writes data as it goes, so a damaged file leaves a truncated output.
+    # Decrypting under a temporary name keeps it from passing for a good one.
+    PARTIAL="$ARCHIVE_DIR/_sensitive_datas.tar.xz.partial"
+    rm -f "$PARTIAL"
+    if ! decrypt_age "$ARCHIVE_DIR/_sensitive_datas.tar.xz.age" "$PARTIAL" \
+        || ! mv -f "$PARTIAL" "$ARCHIVE_DIR/_sensitive_datas.tar.xz"; then
+        rm -f "$PARTIAL"
+        echo "ERROR: Decryption failed!"
+        echo "Possible causes:"
+        echo "  - your public key was not in recipients.txt when the backup was made"
+        echo "  - wrong passphrase (CRYPTOKEN or recovery key)"
+        echo "  - corrupted or modified backup file"
+        exit 1
+    fi
+else
+    # ---- Old format (.enc), kept for compatibility ----
+
+    # Build the decryption arguments as an array (no word splitting issues).
+    # The passphrase is deliberately never echoed: terminals and CI logs keep it.
+    DECRYPT_ARGS=()
+    if [ -n "$CRYPTOKEN" ]; then
+        # Passed through the environment ("-pass env:"), never on the command line
+        # where "ps" would show it. Supported by OpenSSL and LibreSSL.
+        DECRYPT_ARGS=(-pass env:CRYPTOKEN)
+        echo "Using encryption key for decryption..."
+    else
+        echo "No encryption key provided - attempting unencrypted restore..."
+    fi
+
+    # Perform the decryption (checked directly: a failure must stop the restore)
+    if ! CRYPTOKEN="${CRYPTOKEN:-}" openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" "${DECRYPT_ARGS[@]}" \
+        -in "$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc" \
+        -out "$ARCHIVE_DIR/_sensitive_datas.tar.xz"; then
+        echo "ERROR: Decryption failed!"
+        echo "Possible causes:"
+        echo "  - Wrong encryption key (CRYPTOKEN)"
+        echo "  - Corrupted backup file"
+        echo "  - File not found: $ARCHIVE_DIR/_sensitive_datas.tar.xz.enc"
+        exit 1
+    fi
 fi
 
 # Step 4: Verify archive integrity
 # ----------------------------------
 echo "Verifying archive integrity..."
-if [ -f "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256" ]; then
+if [ "$FORMAT" = age ]; then
+    # Any .sha256 file here belongs to an older backup and must be ignored.
+    echo "✓ Archive integrity verified (authenticated by age)"
+elif [ -f "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256" ]; then
     EXPECTED_HASH=$(cat "$ARCHIVE_DIR/_sensitive_datas.tar.xz.sha256")
     ACTUAL_HASH=$("${SHA256_CMD[@]}" "$ARCHIVE_DIR/_sensitive_datas.tar.xz" | cut -d' ' -f1)
     
@@ -413,7 +487,7 @@ echo "==========================================================================
 # ----------------------------------------
 # NOTHING is deleted automatically here: the decrypted archive is the full
 # copy of the backup and is what you need to investigate a problem. The
-# procedure below only uses openssl and tar, so it also works without this
+# procedure below only uses age (or openssl) and tar, so it also works without this
 # script (for example if it is broken or missing).
 ARCHIVE_ENC="$ARCHIVE_DIR/_sensitive_datas.tar.xz.enc"
 ARCHIVE_TAR="$ARCHIVE_DIR/_sensitive_datas.tar.xz"
@@ -427,6 +501,18 @@ if [ -n "${SAFE_EXTRACT_DIR:-}" ]; then
     echo "Safe extraction directory (also kept): $SAFE_EXTRACT_DIR"
 fi
 echo ""
+if [ "$FORMAT" = age ]; then
+    # A key is given with -i; for a passphrase age simply asks for it.
+    HOW=""
+    sd_is_passphrase_file "$ARCHIVE_DIR/_sensitive_datas.tar.xz.age" || HOW="-i \"$IDENTITY\" "
+    echo "A. Decrypt by hand (age: https://age-encryption.org):"
+    echo "     \"$AGE_DIR/age\" -d $HOW-o \"$ARCHIVE_TAR\" \\"
+    echo "       \"$ARCHIVE_DIR/_sensitive_datas.tar.xz.age\""
+    [ -n "$HOW" ] && echo "   Without your key: -i \"$PROJECT_ROOT/_sensitive_datas_project/$SD_RECOVERY_NAME\" (asks for its passphrase)."
+    echo ""
+    echo "B. Integrity: nothing to do, age refuses a modified file."
+    echo ""
+else
 echo "A. Decrypt by hand (same result as this script; works on Linux, macOS, Git Bash):"
 echo "     read -rs CRYPTOKEN && export CRYPTOKEN        # no shell-history entry"
 echo "     openssl enc -${CIPHER_ALGO} -a -d -pbkdf2 -iter ${PBKDF2_ITERATIONS} -pass env:CRYPTOKEN \\"
@@ -438,6 +524,7 @@ echo "B. Verify integrity (expected value is in the .sha256 file when it exists)
 echo "     cat \"$ARCHIVE_ENC\".sha256 2>/dev/null || cat \"${ARCHIVE_TAR}.sha256\""
 echo "     sha256sum \"$ARCHIVE_TAR\"        # or: shasum -a 256 \"$ARCHIVE_TAR\""
 echo ""
+fi
 echo "C. List, then inspect without touching the project:"
 echo "     tar -tvJf \"$ARCHIVE_TAR\""
 echo "     mkdir -p /tmp/sd_inspect && tar -xvJf \"$ARCHIVE_TAR\" -C /tmp/sd_inspect"
@@ -450,7 +537,9 @@ echo "E. When you are done, remove the clear-text copies yourself (they contain 
 echo "     rm \"$ARCHIVE_TAR\""
 echo "     rm -rf /tmp/sd_inspect${SAFE_EXTRACT_DIR:+ \"$SAFE_EXTRACT_DIR\"}"
 echo ""
-echo "If decryption fails: check the passphrase (typos, trailing newline), that the .enc"
-echo "file is complete, and that the parameters above match the ones used by the script"
-echo "that wrote the backup (all versions so far: ${CIPHER_ALGO}, PBKDF2, ${PBKDF2_ITERATIONS} iterations)."
+if [ "$FORMAT" = openssl ]; then
+    echo "If decryption fails: check the passphrase (typos, trailing newline), that the .enc"
+    echo "file is complete, and that the parameters above match the ones used by the script"
+    echo "that wrote the backup (before 4.0.0: ${CIPHER_ALGO}, PBKDF2, ${PBKDF2_ITERATIONS} iterations)."
+fi
 echo "=================================================================================="

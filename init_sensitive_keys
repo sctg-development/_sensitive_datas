@@ -1,0 +1,147 @@
+#!/bin/bash
+#
+# Copyright (c) 2025 Ronan Le Meillat - SCTG Development
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+# =============================================================================
+# Post-quantum key setup (version: see VERSION below)
+# =============================================================================
+#
+# Run once per person or machine and per project, before store_sensitive_datas:
+# 1. creates your private key if you have none (outside the project, mode 600);
+# 2. adds the matching public key to _sensitive_datas_project/recipients.txt.
+#
+# With --recovery it creates instead an extra key whose private half is
+# encrypted with a passphrase and stored in the project. Restoring on a brand
+# new machine then only needs the repository and that passphrase.
+#
+# Usage:
+#   export PROJECT_ROOT="/path/to/project"
+#   ./init_sensitive_keys [--label "name"]
+#   ./init_sensitive_keys --recovery
+#
+# No existing key is ever replaced: losing a private key makes the backups
+# encrypted to it unreadable.
+# =============================================================================
+
+# Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
+# release so that copies of this script in other projects can be compared.
+VERSION="4.0.0"
+
+RECOVERY=0
+LABEL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version|-v) echo "init_sensitive_keys $VERSION"; exit 0 ;;
+        --recovery)   RECOVERY=1 ;;
+        --label)      LABEL="${2:-}"; [ $# -gt 1 ] && shift ;;
+        *) echo "Usage: $0 [--label NAME] [--recovery] [--version]"; exit 1 ;;
+    esac
+    shift
+done
+
+# Private keys are created below: never readable by other users.
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/age.sh
+source "$SCRIPT_DIR/lib/age.sh" || exit 1
+
+# Resolved before any "cd", because AGE_IDENTITY may be a relative path.
+IDENTITY="$(sd_identity_path)"
+
+if [ -z "$PROJECT_ROOT" ] || ! cd "$PROJECT_ROOT"; then
+    echo "ERROR: set PROJECT_ROOT to the project root directory"
+    exit 1
+fi
+ensure_age || exit 1
+
+# Always the project directory, like files_to_backup.txt, even when BACKUP_DIR
+# sends the archive elsewhere: these files describe the project.
+KEYS_DIR="$PWD/_sensitive_datas_project"
+RECIPIENTS="$KEYS_DIR/$SD_RECIPIENTS_NAME"
+mkdir -p "$KEYS_DIR" || exit 1
+
+# Append a public key to recipients.txt unless it is already there.
+# Args: $1 = public key, $2 = comment that tells humans whose key it is.
+add_recipient() {
+    if [ -f "$RECIPIENTS" ] && sd_list_recipients "$RECIPIENTS" | grep -xF -- "$1" >/dev/null; then
+        echo "✓ This public key is already in $RECIPIENTS"
+        return 0
+    fi
+    # The comment is one line by construction: a newline in the label could
+    # otherwise smuggle an additional key into the file.
+    # The leading blank line also protects a file with no final newline.
+    printf '\n# %s\n%s\n' "$(printf '%s' "$2" | tr -d '\r\n')" "$1" >> "$RECIPIENTS" || return 1
+    echo "✓ Public key added to $RECIPIENTS"
+}
+
+if [ "$RECOVERY" -eq 1 ]; then
+    RECOVERY_FILE="$KEYS_DIR/$SD_RECOVERY_NAME"
+    if [ -e "$RECOVERY_FILE" ]; then
+        echo "ERROR: $RECOVERY_FILE already exists and is never replaced"
+        exit 1
+    fi
+    # Kept in memory only: the clear private key must never reach the disk.
+    SECRET="$(age-keygen -pq 2>/dev/null)"
+    PUBLIC="$(printf '%s\n' "$SECRET" | age-keygen -y)"
+    if [ -z "$PUBLIC" ]; then
+        echo "ERROR: key generation failed"
+        exit 1
+    fi
+    echo "Press Enter at the prompt to let age generate a strong passphrase (recommended):"
+    echo "this file is committed, so the passphrase is its only protection."
+    if ! printf '%s\n' "$SECRET" | age -p -a -o "$RECOVERY_FILE"; then
+        echo "ERROR: the recovery key was not created"
+        rm -f "$RECOVERY_FILE"                    # created by this run (checked above)
+        exit 1
+    fi
+    unset SECRET
+    add_recipient "$PUBLIC" "${LABEL:-recovery key ($SD_RECOVERY_NAME)}" || exit 1
+    echo "✓ Recovery key created: $RECOVERY_FILE"
+    echo "Store the passphrase in a password manager, NOT in this project."
+else
+    if [ -f "$IDENTITY" ]; then
+        echo "✓ Using your existing private key: $IDENTITY"
+    else
+        mkdir -p "$(dirname "$IDENTITY")" || exit 1
+        age-keygen -pq -o "$IDENTITY" 2>/dev/null || {
+            echo "ERROR: cannot create $IDENTITY"
+            exit 1
+        }
+        echo "✓ Private key created: $IDENTITY"
+        echo "Never commit it. Keep a copy in a password manager."
+    fi
+    PUBLIC="$(age-keygen -y "$IDENTITY")"
+    # A classic key would make every later backup fail, so refuse it now.
+    case "$PUBLIC" in
+        age1pq1*) ;;
+        *) echo "ERROR: $IDENTITY does not hold exactly one post-quantum key"; exit 1 ;;
+    esac
+    if [ "$(printf '%s\n' "$PUBLIC" | wc -l)" -ne 1 ]; then
+        echo "ERROR: $IDENTITY does not hold exactly one post-quantum key"
+        exit 1
+    fi
+    add_recipient "$PUBLIC" "${LABEL:-$(whoami)}" || exit 1
+    if [ ! -e "$KEYS_DIR/$SD_RECOVERY_NAME" ]; then
+        echo "⚠️  No recovery key: if every private key is lost, so are the backups."
+        echo "    Create one with: $0 --recovery"
+    fi
+fi
+echo "Next: run store_sensitive_datas, then commit _sensitive_datas_project/."

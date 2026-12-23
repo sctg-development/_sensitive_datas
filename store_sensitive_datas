@@ -33,27 +33,33 @@
 # - Launch scripts
 #
 # The backup process:
-# 1. Validates required environment variables
+# 1. Validates the environment and finds age (downloads it when missing)
 # 2. Creates a compressed tar.xz archive of specified files
-# 3. Calculates SHA256 integrity hash for verification
-# 4. Ensures .gitignore excludes the archive from version control
-# 5. Encrypts the archive using AES-256-CBC with PBKDF2 key derivation
+# 3. Hashes the archive, only to check the result of step 5
+# 4. Ensures .gitignore excludes the clear-text archive from version control
+# 5. Encrypts the archive with age and test-decrypts the result
 # 6. Removes the unencrypted archive for security
+#
+# Two encryption modes, chosen automatically:
+# - KEYS (recommended): used when _sensitive_datas_project/recipients.txt exists.
+#   Post-quantum hybrid keys (ML-KEM-768 + X25519), created by
+#   init_sensitive_keys. Each person has a key, there is no shared secret.
+# - PASSPHRASE: used otherwise, with CRYPTOKEN. No public-key cryptography, so
+#   nothing for a quantum computer to break, but only as strong as the passphrase.
 #
 # Requirements:
 # - PROJECT_ROOT environment variable must be set
-# - CRYPTOKEN environment variable must be set for encryption
-# - OpenSSL must be installed
-# - tar must be installed
+# - your private key (keys mode) or CRYPTOKEN (passphrase mode)
+# - tar must be installed; age is downloaded if needed (see lib/age.sh)
 #
 # Usage:
 #   export PROJECT_ROOT="/path/to/project"
-#   export CRYPTOKEN="your-encryption-key"
+#   ./init_sensitive_keys        # once
 #   ./store_sensitive_datas
 #
 # Output (project data, to be committed in the PROJECT repository):
-#   _sensitive_datas_project/_sensitive_datas.tar.xz.enc    (encrypted backup)
-#   _sensitive_datas_project/_sensitive_datas.tar.xz.sha256 (integrity hash)
+#   _sensitive_datas_project/_sensitive_datas.tar.xz.age    (encrypted backup)
+# There is no .sha256 file anymore: age detects any modification by itself.
 #
 # Files to back up (so the script itself never has to be edited):
 #   _sensitive_datas_project/files_to_backup.txt, one path or glob per line,
@@ -65,14 +71,13 @@
 # Why a separate directory: when this toolkit is installed as a git subtree in
 # "_sensitive_datas/", that directory belongs to the toolkit repository. Project
 # artifacts must not be written there. Set BACKUP_DIR to change the location
-# (relative to PROJECT_ROOT, or absolute). The archive content is unchanged, so
-# older restore scripts can still read it once the two files are copied to
-# "_sensitive_datas/".
+# (relative to PROJECT_ROOT, or absolute). Restoring needs toolkit 4.0.0 or later:
+# earlier versions cannot read the age format.
 # =============================================================================
 
 # Toolkit version (semantic versioning, see CHANGELOG.md). Bump it on every
 # release so that copies of this script in other projects can be compared.
-VERSION="3.3.0"
+VERSION="4.0.0"
 
 # Print the version and exit; handled first so it never touches the system.
 case "${1:-}" in
@@ -125,6 +130,15 @@ if [ -f "$SCRIPT_DIR/../.env" ]; then
     set +a
 fi
 
+# Loaded after .env, which may set AGE_IDENTITY, and before the "cd" below: a
+# relative AGE_IDENTITY refers to the directory the user is in.
+# shellcheck source=lib/age.sh
+source "$SCRIPT_DIR/lib/age.sh" || {
+    echo "ERROR: $SCRIPT_DIR/lib/age.sh is missing: install the whole toolkit"
+    exit 1
+}
+IDENTITY="$(sd_identity_path)"
+
 # Step 1: Validate PROJECT_ROOT and move there
 # --------------------------------------------
 # This must happen before the SSH/GPG sections: they stage key copies with
@@ -157,6 +171,58 @@ cleanup_staged() {
           "$PROJECT_ROOT/_sensitive_datas/ssh_key_filename.txt" "$PROJECT_ROOT/_sensitive_datas/gpg_key_id.txt"
 }
 trap cleanup_staged EXIT
+
+# Step 1b: Choose the encryption mode and check it can work
+# ---------------------------------------------------------
+# Done before any secret is copied, so a missing key or tool leaves no trace.
+# recipients.txt always lives in the project directory, like files_to_backup.txt.
+RECIPIENTS="$PROJECT_ROOT/_sensitive_datas_project/$SD_RECIPIENTS_NAME"
+if [ -f "$RECIPIENTS" ]; then
+    MODE=keys
+    sd_check_recipients "$RECIPIENTS" || exit 1
+    # The private key is not needed to encrypt, but it is to prove that the
+    # backup can be read again before the clear-text archive is deleted.
+    if [ ! -f "$IDENTITY" ]; then
+        echo "ERROR: private key not found: $IDENTITY"
+        echo "Run init_sensitive_keys, or set AGE_IDENTITY to your key file."
+        exit 1
+    fi
+elif [ -n "${CRYPTOKEN}" ]; then
+    MODE=passphrase
+else
+    echo "ERROR: no encryption key: CRYPTOKEN is empty and there is no $RECIPIENTS"
+    echo "Run init_sensitive_keys (recommended), or set CRYPTOKEN to a long passphrase"
+    exit 1
+fi
+ensure_age || exit 1
+
+# Anyone who can push to the project can add a key to recipients.txt and would
+# then be able to read the next backup. The list last used on this machine is
+# therefore remembered outside the project, and a change must be approved.
+if [ "$MODE" = keys ]; then
+    echo "This backup will be readable with these keys:"
+    sd_show_recipients "$RECIPIENTS"
+    # One file per project; the name is derived from its path.
+    KNOWN_RECIPIENTS="$SD_CONFIG_DIR/known_recipients/$(printf '%s' "$PROJECT_ROOT" | "${SHA256_CMD[@]}" | cut -d' ' -f1)"
+    CURRENT_RECIPIENTS="$(sd_list_recipients "$RECIPIENTS" | LC_ALL=C sort -u)"
+    if [ -f "$KNOWN_RECIPIENTS" ] && [ "$(cat "$KNOWN_RECIPIENTS")" != "$CURRENT_RECIPIENTS" ]; then
+        echo "⚠️  This list CHANGED since your last backup. Before, it was:"
+        sd_show_recipients "$KNOWN_RECIPIENTS"
+        if [ "${ACCEPT_RECIPIENTS:-}" != 1 ]; then
+            ANSWER=""
+            # Without a terminal nobody can approve: stop instead of guessing.
+            [ -t 0 ] && read -r -p "Encrypt to the new list? [y/N] " ANSWER
+            case "$ANSWER" in
+                y|Y|yes) ;;
+                *) echo "ERROR: change not approved (check git log, then set ACCEPT_RECIPIENTS=1)"; exit 1 ;;
+            esac
+        fi
+    fi
+    if [ "$(printf '%s\n' "$CURRENT_RECIPIENTS" | wc -l)" -eq 1 ]; then
+        echo "⚠️  Only one key can read this backup: if it is lost, so is the backup."
+        echo "    Add a recovery key with: init_sensitive_keys --recovery"
+    fi
+fi
 mkdir -p _sensitive_datas
 
 # Determine SSH key to backup
@@ -230,16 +296,6 @@ BACKUP_DIR="${BACKUP_DIR:-$PROJECT_DIR}"
 # Previous location (before 3.1.0). Only used to warn about a stale backup.
 LEGACY_DIR="_sensitive_datas"
 
-# Encryption configuration
-# AES-256-CBC with PBKDF2 provides strong encryption with key derivation
-# Note: AES-GCM would be preferred for authenticated encryption, but may not be
-# supported in all OpenSSL versions. AES-CBC with PBKDF2 is widely compatible.
-CIPHER_ALGO="aes-256-cbc"
-
-# PBKDF2 iterations for key derivation (higher = more secure but slower)
-# 100,000 iterations provides good security while remaining practical
-PBKDF2_ITERATIONS=100000
-
 # =============================================================================
 # Main Script Logic
 # =============================================================================
@@ -253,6 +309,7 @@ mkdir -p "$BACKUP_PATH" || {
     echo "ERROR: cannot create backup directory: $BACKUP_PATH"
     exit 1
 }
+ENCRYPTED="$BACKUP_PATH/_sensitive_datas.tar.xz.age"
 
 # Parse one line of files_to_backup.txt. Sets PARSED to the entry, or to "" when
 # the line must be skipped (blank, comment, unusable).
@@ -332,11 +389,25 @@ if [ ${#sanitized_files[@]} -eq 0 ]; then
 fi
 FILES_TO_BACKUP=("${sanitized_files[@]}")
 
-if [ -z "${CRYPTOKEN}" ]; then
-    echo "ERROR: CRYPTOKEN is empty"
-    echo "Please set CRYPTOKEN to your encryption passphrase"
-    exit 1
-fi
+# Encrypt a file with the selected mode. Args: $1 = input, $2 = output.
+# The passphrase goes through the environment, never on the command line where
+# "ps" would show it. age reads its own variable name, hence the renaming.
+encrypt_archive() {
+    if [ "$MODE" = keys ]; then
+        age -e -R "$RECIPIENTS" -o "$2" "$1"
+    else
+        AGE_PASSPHRASE="$CRYPTOKEN" age -e -j batchpass -o "$2" "$1"
+    fi
+}
+
+# Decrypt a file to standard output with the selected mode. Args: $1 = input.
+decrypt_archive() {
+    if [ "$MODE" = keys ]; then
+        age -d -i "$IDENTITY" "$1"
+    else
+        AGE_PASSPHRASE="$CRYPTOKEN" age -d -j batchpass "$1"
+    fi
+}
 
 # Printed when the encrypted backup could not be produced or verified. The
 # clear-text archive is kept on purpose (restricted permissions): it may be the
@@ -347,9 +418,10 @@ keep_clear_text_notice() {
     echo "  $BACKUP_PATH/_sensitive_datas.tar.xz   (readable by you only)"
     echo "It contains secrets. Once you have fixed the problem:"
     echo "  - run this script again (it rebuilds the archive), or encrypt it by hand:"
-    echo "      read -rs CRYPTOKEN && export CRYPTOKEN"
-    echo "      openssl enc -${CIPHER_ALGO} -a -pbkdf2 -iter ${PBKDF2_ITERATIONS} -salt -pass env:CRYPTOKEN \\"
-    echo "        -in \"$BACKUP_PATH/_sensitive_datas.tar.xz\" -out \"$BACKUP_PATH/_sensitive_datas.tar.xz.enc\""
+    # "age -p" asks for the passphrase: nothing ends up in the shell history.
+    local how="-p"
+    [ "$MODE" = keys ] && how="-R \"$RECIPIENTS\""
+    echo "      \"$AGE_DIR/age\" $how -o \"$ENCRYPTED\" \"$BACKUP_PATH/_sensitive_datas.tar.xz\""
     echo "  - then delete the clear-text archive yourself:"
     echo "      rm \"$BACKUP_PATH/_sensitive_datas.tar.xz\""
 }
@@ -367,12 +439,12 @@ if [ ! -s "$BACKUP_PATH/_sensitive_datas.tar.xz" ]; then
     exit 1
 fi
 
-# Step 3: Calculate integrity hash
-# -----------------------------------
-echo "Calculating SHA256 integrity hash..."
+# Step 3: Hash the archive
+# ------------------------
+# Only compared in memory with the test decryption below. It is not published:
+# age authenticates the content, and the hash of a clear-text archive tells an
+# observer whether the secrets changed.
 ARCHIVE_HASH=$("${SHA256_CMD[@]}" "$BACKUP_PATH/_sensitive_datas.tar.xz" | cut -d' ' -f1)
-echo "$ARCHIVE_HASH" > "$BACKUP_PATH/_sensitive_datas.tar.xz.sha256"
-echo "✓ Integrity hash saved: $ARCHIVE_HASH"
 
 # Step 4: Make sure temporary secrets are git-ignored
 # ---------------------------------------------------
@@ -387,7 +459,7 @@ ensure_ignored() {
 }
 
 # In the backup directory only the clear-text archive is ignored: the encrypted
-# archive and its hash are meant to be committed in the (private) project repo.
+# archive is meant to be committed in the (private) project repo.
 ensure_ignored "$BACKUP_PATH/.gitignore" "_sensitive_datas.tar.xz"
 
 # Key material is staged in "_sensitive_datas/" while the archive is built. The
@@ -399,17 +471,13 @@ ensure_ignored "$PROJECT_ROOT/_sensitive_datas/.gitignore" "ssh_*.key"
 
 # Step 5: Encrypt the archive
 # ---------------------------
-# The passphrase is given to openssl through the environment ("-pass env:"),
-# not on the command line, so it never shows up in the process list. "-pass
-# env:" works with OpenSSL and LibreSSL (macOS), on Linux and in Git Bash.
-# Prefixing the variable makes it visible to openssl even if CRYPTOKEN was set
-# without being exported. Parameters must never change without keeping the old
-# ones readable by restore_sensitive_datas.
-echo "Encrypting archive with ${CIPHER_ALGO}..."
-if ! CRYPTOKEN="$CRYPTOKEN" openssl enc -"${CIPHER_ALGO}" -a -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -salt -pass env:CRYPTOKEN \
-    -in "$BACKUP_PATH/_sensitive_datas.tar.xz" \
-    -out "$BACKUP_PATH/_sensitive_datas.tar.xz.enc"; then
+# Written under a temporary name: the previous backup stays intact until the
+# new one is proven readable.
+echo "Encrypting archive with age ($MODE mode)..."
+rm -f "$ENCRYPTED.new"
+if ! encrypt_archive "$BACKUP_PATH/_sensitive_datas.tar.xz" "$ENCRYPTED.new"; then
     echo "ERROR: Encryption failed"
+    rm -f "$ENCRYPTED.new"
     keep_clear_text_notice
     exit 1
 fi
@@ -419,14 +487,26 @@ fi
 # Only then is the clear-text archive removed. A truncated or unreadable
 # backup would otherwise be discovered on the day it is needed.
 echo "Verifying the encrypted backup (test decryption)..."
-VERIFY_HASH=$(CRYPTOKEN="$CRYPTOKEN" openssl enc -"${CIPHER_ALGO}" -a -d -pbkdf2 -iter "${PBKDF2_ITERATIONS}" -pass env:CRYPTOKEN \
-    -in "$BACKUP_PATH/_sensitive_datas.tar.xz.enc" 2>/dev/null | "${SHA256_CMD[@]}" | cut -d' ' -f1)
+VERIFY_HASH=$(decrypt_archive "$ENCRYPTED.new" | "${SHA256_CMD[@]}" | cut -d' ' -f1)
 if [ "$VERIFY_HASH" != "$ARCHIVE_HASH" ]; then
     echo "ERROR: the encrypted backup does not decrypt to the original archive"
+    [ "$MODE" = keys ] && echo "Is the public key of $IDENTITY in $RECIPIENTS?"
+    rm -f "$ENCRYPTED.new"
+    keep_clear_text_notice
+    exit 1
+fi
+if ! mv -f "$ENCRYPTED.new" "$ENCRYPTED"; then
+    echo "ERROR: cannot write $ENCRYPTED"
     keep_clear_text_notice
     exit 1
 fi
 echo "✓ Test decryption matches the archive"
+
+# Remember the approved list only now that a backup really uses it.
+if [ "$MODE" = keys ]; then
+    mkdir -p "$(dirname "$KNOWN_RECIPIENTS")"
+    printf '%s\n' "$CURRENT_RECIPIENTS" > "$KNOWN_RECIPIENTS"
+fi
 
 # Step 6b: Clean up the clear-text archive (the encrypted copy is verified)
 # -------------------------------------------------------------------------
@@ -436,16 +516,20 @@ rm "$BACKUP_PATH/_sensitive_datas.tar.xz"
 # Step 7: Confirmation
 # -------------------
 echo "✓ Backup completed successfully!"
-echo "Encrypted backup saved as: $BACKUP_PATH/_sensitive_datas.tar.xz.enc"
-echo "Algorithm used: ${CIPHER_ALGO} with PBKDF2 (${PBKDF2_ITERATIONS} iterations)"
+echo "Encrypted backup saved as: $ENCRYPTED"
 
-# Warn about a backup left at the pre-3.1.0 location: it is no longer updated,
-# so restoring from it later would silently bring back outdated data.
-if [ "$BACKUP_PATH" != "$PROJECT_ROOT/$LEGACY_DIR" ] && [ -f "$PROJECT_ROOT/$LEGACY_DIR/_sensitive_datas.tar.xz.enc" ]; then
-    echo "⚠️  A legacy backup still exists in $LEGACY_DIR/ and is NOT updated anymore."
+# Warn about backups in the pre-4.0.0 format, here or at the pre-3.1.0 location.
+# They are no longer updated and are easier to attack than the new format. They
+# are never deleted automatically: the user may still need them.
+for old in "$BACKUP_PATH" "$PROJECT_ROOT/$LEGACY_DIR"; do
+    [ -f "$old/_sensitive_datas.tar.xz.enc" ] || continue
+    echo "⚠️  A legacy backup still exists in $old/ and is NOT updated anymore."
     echo "    Once you have checked the new one, remove it (and unstage it from git):"
-    echo "      rm $LEGACY_DIR/_sensitive_datas.tar.xz.enc $LEGACY_DIR/_sensitive_datas.tar.xz.sha256"
-fi
+    echo "      rm \"$old/_sensitive_datas.tar.xz.enc\" \"$old/_sensitive_datas.tar.xz.sha256\""
+    echo "    It stays in the git history: if its passphrase was weak or shared, renew the secrets."
+    # Both paths are the same directory when BACKUP_DIR is the legacy one.
+    [ "$BACKUP_PATH" = "$PROJECT_ROOT/$LEGACY_DIR" ] && break
+done
 
 # Clean up GPG key files for security
 echo "Removing temporary GPG key files for security..."
